@@ -186,7 +186,9 @@ func run() int {
 
 	informersFactory.Start(ctx.Done())
 
-	controller := cmd.Start(ctx, networkpolicy.NewPolicyEngine(podInfoProvider, evaluators), dpCfg, opts)
+	policyEngine := networkpolicy.NewPolicyEngine(podInfoProvider, evaluators)
+	policyEngine.SetNodeName(nodeName)
+	controller := cmd.Start(ctx, policyEngine, dpCfg, opts)
 	if nriIPResolver != nil {
 		syncSets := func(syncCtx context.Context) {
 			if err := controller.SyncPodIPSets(syncCtx); err != nil {
