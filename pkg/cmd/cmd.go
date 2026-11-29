@@ -10,6 +10,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	nodeutil "k8s.io/component-helpers/node/util"
 	"k8s.io/klog/v2"
 
 	"sigs.k8s.io/kube-network-policies/pkg/dataplane"
@@ -60,12 +61,7 @@ func Start(ctx context.Context, policyEngine *networkpolicy.PolicyEngine, dpConf
 
 	printVersion()
 
-	// Log the verdicts out of the packet processing path.
-	if opts.LogVerdicts != networkpolicy.VerdictLogNone {
-		verdictLogger := networkpolicy.NewVerdictLogger(logger, opts.LogVerdicts)
-		policyEngine.SetVerdictLogger(verdictLogger)
-		go verdictLogger.Run(ctx)
-	}
+	configurePolicyEngine(ctx, policyEngine, opts)
 
 	// Start metrics server
 	http.Handle("/metrics", promhttp.Handler())
@@ -91,6 +87,30 @@ func Start(ctx context.Context, policyEngine *networkpolicy.PolicyEngine, dpConf
 			utilruntime.HandleError(fmt.Errorf("dataplane controller failed: %w", err))
 		}
 	}()
+}
+
+// configurePolicyEngine wires the common options into policyEngine before the
+// dataplane controller starts evaluating packets.
+func configurePolicyEngine(ctx context.Context, policyEngine *networkpolicy.PolicyEngine, opts *Options) {
+	logger := klog.FromContext(ctx)
+
+	// Set the node name on the engine so egress policies of a Pod are
+	// evaluated only on the node of the source Pod. If the node name can not
+	// be obtained, leave it empty so egress is evaluated on every node as
+	// before.
+	nodeName, err := nodeutil.GetHostname(opts.HostnameOverride)
+	if err != nil {
+		logger.Error(err, "failed to obtain node name, egress policies will be evaluated on every node")
+	} else {
+		policyEngine.SetNodeName(nodeName)
+	}
+
+	// Log the verdicts out of the packet processing path.
+	if opts.LogVerdicts != networkpolicy.VerdictLogNone {
+		verdictLogger := networkpolicy.NewVerdictLogger(logger, opts.LogVerdicts)
+		policyEngine.SetVerdictLogger(verdictLogger)
+		go verdictLogger.Run(ctx)
+	}
 }
 
 func printVersion() {
