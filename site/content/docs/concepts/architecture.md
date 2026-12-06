@@ -40,6 +40,6 @@ graph LR
 ```
 
 * **Dataplane Controller** (`dataplane/controller.go`): The main controller that sets up NFQUEUE, intercepts packets, and orchestrates the policy evaluation process. It creates the necessary nftables rules to redirect traffic.
-* **Policy Engine** (`networkpolicy/engine.go`): Manages a pipeline of `PolicyEvaluator` plugins. The engine runs each packet through the pipeline and makes a final decision based on the verdicts returned by the evaluators.
+* **Policy Engine** (`networkpolicy/engine.go`): Manages a pipeline of `PolicyEvaluator` plugins. The engine runs each packet through the egress and ingress pipelines and makes a final decision based on the verdicts returned by the evaluators. For cross-node pod-to-pod traffic, the egress policies of a pod are evaluated only on the node of the source pod, while the ingress policies of the destination pod are evaluated on the destination node (and also on the source node when the packet is queued there, dropping denied traffic before it leaves the node).
 * **Pod Info Provider** (`podinfo/podinfo.go`): Provides an interface for retrieving pod information. It resolves a packet's IP address to a `PodInfo` object containing all necessary labels, namespaces, and node info.
 * **Policy Evaluators**: Plugins implementing the `PolicyEvaluator` interface that contain the logic for a specific type of network policy.

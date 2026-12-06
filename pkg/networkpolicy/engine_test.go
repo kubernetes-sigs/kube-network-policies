@@ -808,3 +808,176 @@ func TestPolicyEngine_PodIPReuse(t *testing.T) {
 		})
 	}
 }
+
+// The node of the source Pod evaluates its egress policies (and ingress
+// policies of the destination Pod as an early-drop shortcut); the other nodes
+// that receive the packet only evaluate the ingress policies of the
+// destination Pod.
+func TestPolicyEngine_SetNodeName(t *testing.T) {
+	const (
+		srcIP = "10.244.1.2"
+		dstIP = "10.244.2.2"
+	)
+	podOn := func(name, node string) *api.PodInfo {
+		pod := &api.PodInfo{Name: name, Namespace: &api.Namespace{Name: "dev"}}
+		if node != "" {
+			pod.Node = &api.Node{Name: node}
+		}
+		return pod
+	}
+
+	tests := []struct {
+		name        string
+		callSetter  bool
+		nodeName    string // node of the engine, empty when egress is evaluated on every node
+		srcPod      *api.PodInfo
+		dstPod      *api.PodInfo
+		denyEgress  bool
+		denyIngress bool
+		wantEgress  bool // the egress pipeline runs
+		wantIngress bool // the ingress pipeline runs
+		wantAllow   bool
+	}{
+		{
+			name:        "egress is evaluated on every node by default",
+			srcPod:      podOn("client", "worker2"),
+			dstPod:      podOn("server", "worker"),
+			denyEgress:  true,
+			wantEgress:  true,
+			wantIngress: false,
+			wantAllow:   false,
+		},
+		{
+			name:        "empty node name keeps evaluating egress on every node",
+			callSetter:  true,
+			nodeName:    "",
+			srcPod:      podOn("client", "worker2"),
+			dstPod:      podOn("server", "worker"),
+			denyEgress:  true,
+			wantEgress:  true,
+			wantIngress: false,
+			wantAllow:   false,
+		},
+		{
+			name:        "egress of a local Pod is evaluated",
+			callSetter:  true,
+			nodeName:    "worker",
+			srcPod:      podOn("client", "worker"),
+			dstPod:      podOn("server", "worker2"),
+			denyEgress:  true,
+			wantEgress:  true,
+			wantIngress: false,
+			wantAllow:   false,
+		},
+		{
+			name:        "source node also evaluates ingress of remote destination Pod as shortcut",
+			callSetter:  true,
+			nodeName:    "worker",
+			srcPod:      podOn("client", "worker"),
+			dstPod:      podOn("server", "worker2"),
+			denyIngress: true,
+			wantEgress:  true,
+			wantIngress: true,
+			wantAllow:   false,
+		},
+		{
+			name:        "egress of a Pod on another node is not evaluated",
+			callSetter:  true,
+			nodeName:    "worker",
+			srcPod:      podOn("client", "worker2"),
+			dstPod:      podOn("server", "worker"),
+			denyEgress:  true,
+			wantEgress:  false,
+			wantIngress: true,
+			wantAllow:   true,
+		},
+		{
+			name:        "ingress is evaluated when the source Pod is on another node",
+			callSetter:  true,
+			nodeName:    "worker",
+			srcPod:      podOn("client", "worker2"),
+			dstPod:      podOn("server", "worker"),
+			denyIngress: true,
+			wantEgress:  false,
+			wantIngress: true,
+			wantAllow:   false,
+		},
+		{
+			name:        "egress of a Pod with no known node is evaluated",
+			callSetter:  true,
+			nodeName:    "worker",
+			srcPod:      podOn("client", ""),
+			dstPod:      podOn("server", "worker"),
+			denyEgress:  true,
+			wantEgress:  true,
+			wantIngress: false,
+			wantAllow:   false,
+		},
+		{
+			name:        "egress of a source that is not a Pod is evaluated",
+			callSetter:  true,
+			nodeName:    "worker",
+			srcPod:      nil,
+			dstPod:      podOn("server", "worker"),
+			denyEgress:  true,
+			wantEgress:  true,
+			wantIngress: false,
+			wantAllow:   false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			verdictFor := func(deny bool) api.Verdict {
+				if deny {
+					return api.VerdictDeny
+				}
+				return api.VerdictNext
+			}
+			egressRuns := 0
+			ingressRuns := 0
+			evaluator := &mockPolicyEvaluator{
+				name: "evaluator",
+				evaluateEgress: func(context.Context, *network.Packet, *api.PodInfo, *api.PodInfo) (api.Verdict, error) {
+					egressRuns++
+					return verdictFor(tt.denyEgress), nil
+				},
+				evaluateIngress: func(context.Context, *network.Packet, *api.PodInfo, *api.PodInfo) (api.Verdict, error) {
+					ingressRuns++
+					return verdictFor(tt.denyIngress), nil
+				},
+			}
+			provider := &FuncProvider{GetFunc: func(ip string) (*api.PodInfo, bool) {
+				switch ip {
+				case srcIP:
+					if tt.srcPod != nil {
+						return tt.srcPod, true
+					}
+				case dstIP:
+					if tt.dstPod != nil {
+						return tt.dstPod, true
+					}
+				}
+				return nil, false
+			}}
+			engine := NewPolicyEngine(provider, []api.PolicyEvaluator{evaluator})
+			if tt.callSetter {
+				engine.SetNodeName(tt.nodeName)
+			}
+
+			packet := &network.Packet{SrcIP: net.ParseIP(srcIP), DstIP: net.ParseIP(dstIP)}
+			gotAllow, err := engine.EvaluatePacket(context.Background(), packet)
+			if err != nil {
+				t.Fatalf("EvaluatePacket() error = %v", err)
+			}
+			if gotAllow != tt.wantAllow {
+				t.Errorf("EvaluatePacket() = %v, want %v", gotAllow, tt.wantAllow)
+			}
+			if got := egressRuns > 0; got != tt.wantEgress {
+				t.Errorf("egress pipeline ran = %v, want %v", got, tt.wantEgress)
+			}
+			if got := ingressRuns > 0; got != tt.wantIngress {
+				t.Errorf("ingress pipeline ran = %v, want %v", got, tt.wantIngress)
+			}
+		})
+	}
+}
