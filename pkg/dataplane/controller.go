@@ -559,6 +559,37 @@ func replaceSet(nft *nftables.Conn, set *nftables.Set, elements []nftables.SetEl
 	return nil
 }
 
+// podIPSets returns the sets with the pod IPs impacted by network policies.
+func (c *Controller) podIPSets() (v4Set, v6Set *nftables.Set) {
+	table := &nftables.Table{
+		Name:   c.config.NFTableName,
+		Family: nftables.TableFamilyINet,
+	}
+	v4Set = &nftables.Set{
+		Table:   table,
+		Name:    podV4IPsSet,
+		KeyType: nftables.TypeIPAddr,
+	}
+	v6Set = &nftables.Set{
+		Table:   table,
+		Name:    podV6IPsSet,
+		KeyType: nftables.TypeIP6Addr,
+	}
+	return v4Set, v6Set
+}
+
+// podIPSetElements splits the IPs into the elements of the v4 and v6 pod IP sets.
+func podIPSetElements(ips []netip.Addr) (elementsV4, elementsV6 []nftables.SetElement) {
+	for _, ip := range ips {
+		if ip.Is4() {
+			elementsV4 = append(elementsV4, nftables.SetElement{Key: ip.AsSlice()})
+		} else if ip.Is6() {
+			elementsV6 = append(elementsV6, nftables.SetElement{Key: ip.AsSlice()})
+		}
+	}
+	return elementsV4, elementsV6
+}
+
 // writeNFTablesRules sends the whole ruleset in one transaction. With recreate
 // the table is deleted and created again in the same transaction, otherwise
 // its rules are flushed and the base chains kept.
@@ -569,10 +600,8 @@ func (c *Controller) writeNFTablesRules(ctx context.Context, allPodIPs []netip.A
 	if err != nil {
 		return fmt.Errorf("can not start nftables:%v", err)
 	}
-	table := &nftables.Table{
-		Name:   c.config.NFTableName,
-		Family: nftables.TableFamilyINet,
-	}
+	v4Set, v6Set := c.podIPSets()
+	table := v4Set.Table
 	nft.AddTable(table)
 	if recreate {
 		nft.DelTable(table)
@@ -582,30 +611,8 @@ func (c *Controller) writeNFTablesRules(ctx context.Context, allPodIPs []netip.A
 	}
 
 	// add set with IPs impacted by network policies
-	v4Set := &nftables.Set{
-		Table:   table,
-		Name:    podV4IPsSet,
-		KeyType: nftables.TypeIPAddr,
-	}
-	v6Set := &nftables.Set{
-		Table:   table,
-		Name:    podV6IPsSet,
-		KeyType: nftables.TypeIP6Addr,
-	}
 	if !divertAll {
-		var elementsV4, elementsV6 []nftables.SetElement
-		for _, ip := range allPodIPs {
-			if ip.Is4() {
-				elementsV4 = append(elementsV4, nftables.SetElement{
-					Key: ip.AsSlice(),
-				})
-			} else if ip.Is6() {
-				elementsV6 = append(elementsV6, nftables.SetElement{
-					Key: ip.AsSlice(),
-				})
-			}
-		}
-
+		elementsV4, elementsV6 := podIPSetElements(allPodIPs)
 		if err := replaceSet(nft, v4Set, elementsV4); err != nil {
 			return err
 		}
