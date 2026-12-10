@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"time"
 
 	nfqueue "github.com/florianl/go-nfqueue/v2"
@@ -159,6 +160,7 @@ func newController(
 		}
 	}
 	c.policyEngine.SetDataplaneSyncCallbacks(syncCallback)
+	c.policyEngine.SetDataplaneAddIPsCallbacks(c.addPodIPs)
 
 	return c, nil
 }
@@ -170,7 +172,56 @@ type Controller struct {
 	syncRunner   *runner.BoundedFrequencyRunner
 	connRunner   *runner.BoundedFrequencyRunner
 
+	// setsMu serializes the writes to the pod IP sets, so an IP added for a
+	// new pod is not lost by a sync that read the managed IPs before it.
+	setsMu sync.Mutex
+	// rulesSynced and divertAll describe the ruleset of the last successful
+	// sync, they are protected by setsMu.
+	rulesSynced bool
+	divertAll   bool
+
 	nfq *nfqueue.Nfqueue
+}
+
+// addPodIPs adds the IPs of a new pod to the pod IP sets right away, without
+// waiting for the sync runner, so its first packets are queued. The next
+// syncs keep them as long as an evaluator manages them.
+func (c *Controller) addPodIPs(ctx context.Context, ips []netip.Addr) {
+	logger := klog.FromContext(ctx).WithName("add-pod-ips")
+	c.setsMu.Lock()
+	defer c.setsMu.Unlock()
+	// Before the first sync there are no sets, the first sync includes the
+	// IPs. When all the traffic is diverted there are no sets either.
+	if !c.rulesSynced || c.divertAll {
+		return
+	}
+	if err := c.addPodIPsToSets(ips); err != nil {
+		logger.Error(err, "adding pod IPs to the sets, syncing all the rules", "ips", ips)
+		c.syncRunner.Run()
+		return
+	}
+	logger.V(2).Info("Added pod IPs to the sets", "ips", ips)
+}
+
+// addPodIPsToSets adds the IPs to the pod IP sets in one transaction.
+func (c *Controller) addPodIPsToSets(ips []netip.Addr) error {
+	nft, err := nftables.New()
+	if err != nil {
+		return fmt.Errorf("can not start nftables:%v", err)
+	}
+	v4Set, v6Set := c.podIPSets()
+	elementsV4, elementsV6 := podIPSetElements(ips)
+	if len(elementsV4) > 0 {
+		if err := nft.SetAddElements(v4Set, elementsV4); err != nil {
+			return fmt.Errorf("failed to add elements to Set %s : %v", v4Set.Name, err)
+		}
+	}
+	if len(elementsV6) > 0 {
+		if err := nft.SetAddElements(v6Set, elementsV6); err != nil {
+			return fmt.Errorf("failed to add elements to Set %s : %v", v6Set.Name, err)
+		}
+	}
+	return nft.Flush()
 }
 
 // Run will not return until stopCh is closed. workers determines how many
@@ -514,6 +565,9 @@ func (c *Controller) syncNFTablesRules(ctx context.Context) error {
 		logger.Info("Syncing nftables rules", "elapsed", time.Since(start))
 	}()
 
+	c.setsMu.Lock()
+	defer c.setsMu.Unlock()
+
 	allPodIPs, divertAll, err := c.policyEngine.GetManagedIPs(ctx)
 	if err != nil {
 		return err
@@ -525,6 +579,7 @@ func (c *Controller) syncNFTablesRules(ctx context.Context) error {
 	// https://wiki.nftables.org/wiki-nftables/index.php/Atomic_rule_replacement
 	err = c.writeNFTablesRules(ctx, allPodIPs, divertAll, false)
 	if err == nil {
+		c.rulesSynced, c.divertAll = true, divertAll
 		return nil
 	}
 	if !network.IsNetlinkRejection(err) {
@@ -541,6 +596,7 @@ func (c *Controller) syncNFTablesRules(ctx context.Context) error {
 	if err := c.writeNFTablesRules(ctx, allPodIPs, divertAll, true); err != nil {
 		return err
 	}
+	c.rulesSynced, c.divertAll = true, divertAll
 	logger.Info("nftables table recreated, any packet waiting in an nfqueue of the namespace was dropped")
 	return nil
 }

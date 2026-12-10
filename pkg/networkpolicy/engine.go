@@ -148,6 +148,16 @@ func (e *PolicyEngine) SetDataplaneSyncCallbacks(syncFn api.SyncFunc) {
 	}
 }
 
+// SetDataplaneAddIPsCallbacks registers the dataplane's function to add IPs
+// right away with the evaluators that implement api.DataplaneIPsAdder.
+func (e *PolicyEngine) SetDataplaneAddIPsCallbacks(addFn api.AddIPsFunc) {
+	for _, evaluator := range e.evaluators {
+		if adder, ok := evaluator.(api.DataplaneIPsAdder); ok {
+			adder.SetDataplaneAddIPsCallback(addFn)
+		}
+	}
+}
+
 // Ready returns true if all evaluators are ready.
 func (e *PolicyEngine) Ready() bool {
 	for _, evaluator := range e.evaluators {

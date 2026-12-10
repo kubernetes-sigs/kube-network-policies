@@ -90,6 +90,7 @@ func newTestController(config Config, evaluators []api.PolicyEvaluator) *Control
 		func() error { return controller.syncNFTablesRules(context.Background()) },
 		1*time.Millisecond, 1*time.Millisecond, 10*time.Second)
 	engine.SetDataplaneSyncCallbacks(controller.syncRunner.Run)
+	engine.SetDataplaneAddIPsCallbacks(controller.addPodIPs)
 
 	return controller
 }

@@ -5,6 +5,7 @@ package nri
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
@@ -23,6 +24,8 @@ import (
 var _ podinfo.IPResolver = &NRIResolver{}
 var _ api.PodInfoProvider = &NRIResolver{}
 var _ stub.StopPodInterface = &NRIResolver{}
+var _ api.PolicyEvaluator = &NRIResolver{}
+var _ api.DataplaneIPsAdder = &NRIResolver{}
 
 // NRIResolver listens to NRI events and tracks which pod sandbox owns each
 // IP on the node. A sandbox owns its IPs from RunPodSandbox until
@@ -32,19 +35,29 @@ type NRIResolver struct {
 	stub     stub.Stub
 	nsLister corelisters.NamespaceLister
 
+	// apiResolver is the apiserver view of the pod IPs, the IPs of a sandbox
+	// it does not report yet are managed by the resolver. Nil disables it.
+	apiResolver podinfo.IPResolver
+
 	mu          sync.Mutex
 	podInfoByIP map[string]*api.PodInfo
 	sandboxes   map[string]*api.PodInfo
+	// addIPs adds the IPs of a new sandbox to the dataplane before its
+	// containers start.
+	addIPs api.AddIPsFunc
 }
 
 // NewNRIResolver creates a new resolver that looks up pods via the NRI plugin.
-func NewNRIResolver(ctx context.Context, nodeName string, namespaceInformer coreinformers.NamespaceInformer) (*NRIResolver, error) {
+// If apiResolver is not nil the resolver is also a policy evaluator that
+// manages the IPs of the local pods the apiserver does not report yet.
+func NewNRIResolver(ctx context.Context, nodeName string, namespaceInformer coreinformers.NamespaceInformer, apiResolver podinfo.IPResolver) (*NRIResolver, error) {
 	const (
 		pluginName = "kube-network-policies-podip-resolver"
 		pluginIdx  = "10"
 	)
 	p := &NRIResolver{
 		nodeName:    nodeName,
+		apiResolver: apiResolver,
 		podInfoByIP: make(map[string]*api.PodInfo),
 		sandboxes:   make(map[string]*api.PodInfo),
 	}
@@ -119,9 +132,64 @@ func (p *NRIResolver) GetPodInfoByIP(ip string) (*api.PodInfo, bool) {
 	return podInfo, found
 }
 
+// SetDataplaneAddIPsCallback implements api.DataplaneIPsAdder.
+func (p *NRIResolver) SetDataplaneAddIPsCallback(addFn api.AddIPsFunc) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.addIPs = addFn
+}
+
+// ManagedIPs implements api.PolicyEvaluator. It returns the IPs of the
+// running sandboxes that the apiserver does not report yet for their pod.
+// The kubelet reports them after the containers may have started, until
+// then their traffic has to be processed to enforce the network policies.
+func (p *NRIResolver) ManagedIPs(_ context.Context) ([]netip.Addr, bool, error) {
+	if p.apiResolver == nil {
+		return nil, false, nil
+	}
+	p.mu.Lock()
+	sandboxes := make([]*api.PodInfo, 0, len(p.sandboxes))
+	for _, podInfo := range p.sandboxes {
+		sandboxes = append(sandboxes, podInfo)
+	}
+	p.mu.Unlock()
+
+	var pending []string
+	for _, podInfo := range sandboxes {
+		for _, ip := range podInfo.IPs {
+			if uid, ok := p.apiResolver.LookupPod(ip); !ok || uid != podInfo.UID {
+				pending = append(pending, ip)
+			}
+		}
+	}
+	return parseAddrs(pending), false, nil
+}
+
+// addToDataplane passes the IPs to the dataplane. It must be called without
+// p.mu held, the dataplane may call ManagedIPs.
+func (p *NRIResolver) addToDataplane(ctx context.Context, ips []netip.Addr) {
+	p.mu.Lock()
+	addIPs := p.addIPs
+	p.mu.Unlock()
+	if addIPs == nil || p.apiResolver == nil || len(ips) == 0 {
+		return
+	}
+	addIPs(ctx, ips)
+}
+
+func parseAddrs(ips []string) []netip.Addr {
+	addrs := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if addr, err := netip.ParseAddr(ip); err == nil {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
+}
+
 // Synchronize rebuilds the state from the runtime snapshot. The runtime
 // does not deliver sandbox events while a plugin synchronizes.
-func (p *NRIResolver) Synchronize(_ context.Context, pods []*nriapi.PodSandbox, containers []*nriapi.Container) ([]*nriapi.ContainerUpdate, error) {
+func (p *NRIResolver) Synchronize(ctx context.Context, pods []*nriapi.PodSandbox, containers []*nriapi.Container) ([]*nriapi.ContainerUpdate, error) {
 	klog.Infof("Synchronized state with the runtime (%d pods, %d containers)...",
 		len(pods), len(containers))
 
@@ -158,9 +226,14 @@ func (p *NRIResolver) Synchronize(_ context.Context, pods []*nriapi.PodSandbox, 
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.podInfoByIP = podInfoByIP
 	p.sandboxes = sandboxes
+	p.mu.Unlock()
+
+	// Sandboxes may have started while the plugin was disconnected, their IPs
+	// have to be processed by the dataplane until the apiserver reports them.
+	pending, _, _ := p.ManagedIPs(ctx)
+	p.addToDataplane(ctx, pending)
 	return nil, nil
 }
 
@@ -169,21 +242,32 @@ func (p *NRIResolver) Shutdown(_ context.Context) {
 }
 
 // RunPodSandbox is called after the runtime set up the network of the
-// sandbox, so the sandbox owns its IPs from now on.
-func (p *NRIResolver) RunPodSandbox(_ context.Context, pod *nriapi.PodSandbox) error {
+// sandbox, so the sandbox owns its IPs from now on. The runtime waits for
+// the plugins before it reports the sandbox as ready to the kubelet, so the
+// IPs are in the dataplane before any container of the pod starts.
+func (p *NRIResolver) RunPodSandbox(ctx context.Context, pod *nriapi.PodSandbox) error {
 	ips := getPodIPs(pod)
 	podKey := fmt.Sprintf("%s/%s", pod.GetNamespace(), pod.GetName())
-	klog.V(4).Infof("Starting Pod %s sandbox=%s netns=%s ips=%v", podKey, pod.GetId(), getNetworkNamespace(pod), ips)
+	nsPath := getNetworkNamespace(pod)
+	klog.V(4).Infof("Starting Pod %s sandbox=%s netns=%s ips=%v", podKey, pod.GetId(), nsPath, ips)
 	podInfo := p.getPodInfo(pod, ips)
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	// A sandbox runs once, but if the runtime reports it again the IPs of
 	// the first run must not outlive it.
 	p.release(pod.GetId())
 	p.sandboxes[pod.GetId()] = podInfo
 	for _, ip := range ips {
 		p.podInfoByIP[ip] = podInfo
+	}
+	p.mu.Unlock()
+
+	// The apiserver reports the IPs of the pod after its containers may have
+	// started, until then the dataplane does not know it has to process
+	// their traffic. Sandboxes without their own network namespace use the
+	// host network and are never processed.
+	if nsPath != "" {
+		p.addToDataplane(ctx, parseAddrs(ips))
 	}
 	return nil
 }
