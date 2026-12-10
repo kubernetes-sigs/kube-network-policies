@@ -132,13 +132,17 @@ func run() int {
 	// the containers start running, so policies can be enforced without race conditions.
 	// It decides which local Pod owns an IP, the apiserver view of the IPs is late and
 	// outlives the Pod, so it is passed apart from the other resolvers.
+	// It also knows the IPs of the new local Pods before the apiserver reports them,
+	// as an evaluator it makes the dataplane process their traffic from the first packet.
 	var localResolver podinfo.LocalResolver
+	var nriEvaluator api.PolicyEvaluator
 	if !opts.DisableNRI {
-		nriIPResolver, err := nri.NewNRIResolver(ctx, nodeName, nsInformer)
+		nriIPResolver, err := nri.NewNRIResolver(ctx, nodeName, nsInformer, informerResolver)
 		if err != nil {
 			klog.Infof("failed to create NRI plugin, using apiserver information only: %v", err)
 		} else {
 			localResolver = nriIPResolver
+			nriEvaluator = nriIPResolver
 		}
 	}
 
@@ -174,6 +178,11 @@ func run() int {
 		podInformer,
 		networkPolicyInfomer,
 	))
+
+	// The NRI evaluator never decides about a packet.
+	if nriEvaluator != nil {
+		evaluators = append(evaluators, nriEvaluator)
+	}
 
 	informersFactory.Start(ctx.Done())
 

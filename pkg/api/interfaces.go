@@ -87,3 +87,18 @@ type PolicyEvaluator interface {
 	// must be sent to the nfqueue, disabling the IP set optimization.
 	ManagedIPs(ctx context.Context) (ips []netip.Addr, divertAll bool, err error)
 }
+
+// AddIPsFunc adds IPs to the dataplane right away, without waiting for a
+// sync.
+type AddIPsFunc func(ctx context.Context, ips []netip.Addr)
+
+// DataplaneIPsAdder is implemented by the evaluators that learn about the IPs
+// of new Pods before their containers start, and need them in the dataplane
+// before the next sync. It is optional, the dataplane registers its callback
+// with the evaluators that implement it.
+type DataplaneIPsAdder interface {
+	// SetDataplaneAddIPsCallback allows the dataplane to provide a callback
+	// function. The evaluator calls it synchronously with the IPs it starts
+	// managing, and must return them from ManagedIPs before calling it.
+	SetDataplaneAddIPsCallback(addFn AddIPsFunc)
+}
