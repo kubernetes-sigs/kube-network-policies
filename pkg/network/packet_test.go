@@ -206,6 +206,34 @@ func TestTooShortPackets(t *testing.T) {
 	}
 }
 
+func TestTooShortTCPPackets(t *testing.T) {
+	// Length of: IPv4Header+minimum tcpHeader = 20+20 = 40
+	rawPacket := packetsTCPIPv4[0]
+	for i := 0; i < 40; i++ {
+		_, err := ParsePacket(rawPacket[:i])
+		if err == nil {
+			t.Fatalf("No error when parsing a packet, length=%d", i)
+		}
+	}
+	_, err := ParsePacket(rawPacket)
+	if err != nil {
+		t.Fatalf("Error when parsing a complete packet: %v", err)
+	}
+
+	// IPv6 header followed by a first-fragment header and a truncated
+	// TCP header
+	ipv6 := make([]byte, 40+8+12)
+	ipv6[0] = 0x60
+	ipv6[6] = 44 // next header: fragment
+	ipv6[40] = 6 // next header: tcp
+	for i := 48; i < len(ipv6); i++ {
+		_, err := ParsePacket(ipv6[:i])
+		if err == nil {
+			t.Fatalf("No error when parsing an IPv6 packet, length=%d", i)
+		}
+	}
+}
+
 func comparePacket(t *testing.T, tc string, expected, got Packet) {
 	if got.Family != expected.Family {
 		t.Fatalf("%s: Family: expected=%v, got=%v", tc, expected.Family, got.Family)
