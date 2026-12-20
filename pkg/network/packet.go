@@ -185,6 +185,10 @@ func ParsePacket(b []byte) (Packet, error) {
 	switch protocol {
 	case syscall.IPPROTO_TCP:
 		t.Proto = v1.ProtocolTCP
+		if l4offset+20 > len(b) {
+			// 20 is the minimum length of a TCP header
+			return t, ErrorTooShort
+		}
 		dataOffset := int(b[l4offset+12]>>4) * 4
 		if dataOffset < 20 {
 			return t, ErrorCorrupted
