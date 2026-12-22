@@ -33,16 +33,7 @@ func NewInformerProvider(
 	local LocalResolver,
 	resolvers []IPResolver,
 ) (*InformerProvider, error) {
-	err := podInformer.Informer().AddIndexers(cache.Indexers{
-		PodUIDIndex: func(obj interface{}) ([]string, error) {
-			pod, ok := obj.(*v1.Pod)
-			if !ok {
-				return []string{}, nil
-			}
-			return []string{api.PodUID(pod)}, nil
-		},
-	})
-	if err != nil {
+	if err := ensurePodUIDIndex(podInformer.Informer()); err != nil {
 		return nil, err
 	}
 

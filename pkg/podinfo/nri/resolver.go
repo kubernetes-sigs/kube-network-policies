@@ -21,6 +21,7 @@ import (
 )
 
 var _ podinfo.IPResolver = &NRIResolver{}
+var _ podinfo.LocalPodLister = &NRIResolver{}
 var _ api.PodInfoProvider = &NRIResolver{}
 var _ stub.StopPodInterface = &NRIResolver{}
 
@@ -28,6 +29,7 @@ var _ stub.StopPodInterface = &NRIResolver{}
 // IP on the node. A sandbox owns its IPs from RunPodSandbox until
 // StopPodSandbox or RemovePodSandbox.
 type NRIResolver struct {
+	ctx      context.Context
 	nodeName string
 	stub     stub.Stub
 	nsLister corelisters.NamespaceLister
@@ -35,6 +37,7 @@ type NRIResolver struct {
 	mu          sync.Mutex
 	podInfoByIP map[string]*api.PodInfo
 	sandboxes   map[string]*api.PodInfo
+	onChange    func(context.Context)
 }
 
 // NewNRIResolver creates a new resolver that looks up pods via the NRI plugin.
@@ -44,6 +47,7 @@ func NewNRIResolver(ctx context.Context, nodeName string, namespaceInformer core
 		pluginIdx  = "10"
 	)
 	p := &NRIResolver{
+		ctx:         ctx,
 		nodeName:    nodeName,
 		podInfoByIP: make(map[string]*api.PodInfo),
 		sandboxes:   make(map[string]*api.PodInfo),
@@ -119,9 +123,38 @@ func (p *NRIResolver) GetPodInfoByIP(ip string) (*api.PodInfo, bool) {
 	return podInfo, found
 }
 
+// ListPods returns the active local pod sandboxes currently owning IPs.
+// It iterates podInfoByIP (not sandboxes) so that if a newer sandbox took over
+// an IP before the old sandbox's StopPodSandbox arrived, only the current IP
+// owner is returned. Dual-stack sandboxes appear under both IP keys and are
+// deduplicated by pointer.
+func (p *NRIResolver) ListPods() []*api.PodInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	seen := make(map[*api.PodInfo]struct{}, len(p.sandboxes))
+	res := make([]*api.PodInfo, 0, len(p.sandboxes))
+	for _, podInfo := range p.podInfoByIP {
+		if _, ok := seen[podInfo]; ok {
+			continue
+		}
+		seen[podInfo] = struct{}{}
+		res = append(res, podInfo)
+	}
+	return res
+}
+
+// SetOnChange registers a single callback invoked synchronously outside p.mu
+// whenever active local pod IP ownership changes. Calling SetOnChange again
+// replaces the previously registered callback.
+func (p *NRIResolver) SetOnChange(fn func(context.Context)) {
+	p.mu.Lock()
+	p.onChange = fn
+	p.mu.Unlock()
+}
+
 // Synchronize rebuilds the state from the runtime snapshot. The runtime
 // does not deliver sandbox events while a plugin synchronizes.
-func (p *NRIResolver) Synchronize(_ context.Context, pods []*nriapi.PodSandbox, containers []*nriapi.Container) ([]*nriapi.ContainerUpdate, error) {
+func (p *NRIResolver) Synchronize(ctx context.Context, pods []*nriapi.PodSandbox, containers []*nriapi.Container) ([]*nriapi.ContainerUpdate, error) {
 	klog.Infof("Synchronized state with the runtime (%d pods, %d containers)...",
 		len(pods), len(containers))
 
@@ -152,15 +185,23 @@ func (p *NRIResolver) Synchronize(_ context.Context, pods []*nriapi.PodSandbox, 
 		}
 		podInfo := p.getPodInfo(pod, ips)
 		sandboxes[pod.GetId()] = podInfo
+		// Last sandbox in the snapshot wins if an IP ever appears twice.
 		for _, ip := range ips {
 			podInfoByIP[ip] = podInfo
 		}
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	// Skip notifying on an empty-to-empty startup snapshot.
+	changed := len(p.podInfoByIP) > 0 || len(podInfoByIP) > 0
 	p.podInfoByIP = podInfoByIP
 	p.sandboxes = sandboxes
+	cb := p.onChange
+	p.mu.Unlock()
+
+	if changed && cb != nil {
+		cb(ctx)
+	}
 	return nil, nil
 }
 
@@ -170,58 +211,88 @@ func (p *NRIResolver) Shutdown(_ context.Context) {
 
 // RunPodSandbox is called after the runtime set up the network of the
 // sandbox, so the sandbox owns its IPs from now on.
-func (p *NRIResolver) RunPodSandbox(_ context.Context, pod *nriapi.PodSandbox) error {
-	ips := getPodIPs(pod)
+func (p *NRIResolver) RunPodSandbox(ctx context.Context, pod *nriapi.PodSandbox) error {
+	nsPath := getNetworkNamespace(pod)
 	podKey := fmt.Sprintf("%s/%s", pod.GetNamespace(), pod.GetName())
-	klog.V(4).Infof("Starting Pod %s sandbox=%s netns=%s ips=%v", podKey, pod.GetId(), getNetworkNamespace(pod), ips)
+	// Sandboxes without their own network namespace use the host network (or
+	// are already stopped) and do not own pod IPs.
+	if nsPath == "" {
+		klog.V(4).Infof("Ignoring hostNetwork or stopped pod %s sandbox=%s", podKey, pod.GetId())
+		return nil
+	}
+	ips := getPodIPs(pod)
+	// Skip sandboxes with no resolved IPs so they do not shadow apiserver IPs.
+	if len(ips) == 0 {
+		klog.V(4).Infof("Ignoring pod %s sandbox=%s with no IPs", podKey, pod.GetId())
+		return nil
+	}
+	klog.V(4).Infof("Starting Pod %s sandbox=%s netns=%s ips=%v", podKey, pod.GetId(), nsPath, ips)
 	podInfo := p.getPodInfo(pod, ips)
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	// A sandbox runs once, but if the runtime reports it again the IPs of
-	// the first run must not outlive it.
+	// the first run must not outlive it. Writing podInfoByIP[ip] gives the
+	// newly started sandbox precedence over any older sandbox whose stop event
+	// has not arrived yet.
 	p.release(pod.GetId())
 	p.sandboxes[pod.GetId()] = podInfo
 	for _, ip := range ips {
 		p.podInfoByIP[ip] = podInfo
+	}
+	cb := p.onChange
+	p.mu.Unlock()
+
+	if cb != nil {
+		cb(ctx)
 	}
 	return nil
 }
 
 // StopPodSandbox is called when the runtime tears down the network of the
 // sandbox, the IPs are released and can be assigned to another sandbox.
-func (p *NRIResolver) StopPodSandbox(_ context.Context, pod *nriapi.PodSandbox) error {
+func (p *NRIResolver) StopPodSandbox(ctx context.Context, pod *nriapi.PodSandbox) error {
 	klog.V(4).Infof("Stopping Pod %s/%s sandbox=%s", pod.GetNamespace(), pod.GetName(), pod.GetId())
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.release(pod.GetId())
+	p.releaseAndNotify(ctx, pod.GetId())
 	return nil
 }
 
 // RemovePodSandbox releases the sandbox in case StopPodSandbox was missed.
 // The event may not carry the IPs, see containerd/containerd#11331, but the
 // sandbox ID is enough to release them.
-func (p *NRIResolver) RemovePodSandbox(_ context.Context, pod *nriapi.PodSandbox) error {
+func (p *NRIResolver) RemovePodSandbox(ctx context.Context, pod *nriapi.PodSandbox) error {
 	klog.V(4).Infof("Removing Pod %s/%s sandbox=%s", pod.GetNamespace(), pod.GetName(), pod.GetId())
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.release(pod.GetId())
+	p.releaseAndNotify(ctx, pod.GetId())
 	return nil
 }
 
-// release forgets the sandbox and the IPs it still owns. An IP taken over by
-// a newer sandbox is left alone. It must be called with p.mu held.
-func (p *NRIResolver) release(id string) {
+func (p *NRIResolver) releaseAndNotify(ctx context.Context, id string) {
+	p.mu.Lock()
+	released := p.release(id)
+	cb := p.onChange
+	p.mu.Unlock()
+
+	if released && cb != nil {
+		cb(ctx)
+	}
+}
+
+// release forgets the sandbox and the IPs it still owns, reporting whether any
+// IP ownership entry was removed. An IP taken over by a newer sandbox is left
+// alone. It must be called with p.mu held.
+func (p *NRIResolver) release(id string) bool {
 	podInfo, ok := p.sandboxes[id]
 	if !ok {
-		return
+		return false
 	}
 	delete(p.sandboxes, id)
+	released := false
 	for _, ip := range podInfo.IPs {
 		if p.podInfoByIP[ip] == podInfo {
 			delete(p.podInfoByIP, ip)
+			released = true
 		}
 	}
+	return released
 }
 
 // onClose is called when the connection to the runtime is lost. The state
@@ -230,9 +301,20 @@ func (p *NRIResolver) release(id string) {
 func (p *NRIResolver) onClose() {
 	klog.Infof("Connection to the runtime lost, dropping the local pod state")
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	hadIPs := len(p.podInfoByIP) > 0
 	p.podInfoByIP = make(map[string]*api.PodInfo)
 	p.sandboxes = make(map[string]*api.PodInfo)
+	cb := p.onChange
+	ctx := p.ctx
+	p.mu.Unlock()
+
+	// Skip notifying when the daemon is shutting down (ctx already canceled).
+	if cb != nil && hadIPs && (ctx == nil || ctx.Err() == nil) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		cb(ctx)
+	}
 }
 
 // getPodInfo returns an PodInfo object obtained with the local information
