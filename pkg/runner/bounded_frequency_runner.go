@@ -88,7 +88,6 @@ func construct(name string, fn func() error, minInterval, retryInterval, maxInte
 // called as a goroutine.
 func (bfr *BoundedFrequencyRunner) Loop(stop <-chan struct{}) {
 	klog.V(3).InfoS("Loop running", "runner", bfr.name)
-	defer close(bfr.run)
 
 	bfr.minIntervalTimer = bfr.clock.NewTimer(bfr.minInterval)
 	defer bfr.minIntervalTimer.Stop()

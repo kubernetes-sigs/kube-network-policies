@@ -413,3 +413,19 @@ func Test_BoundedFrequencyRunnerRetry_RealClock(t *testing.T) {
 	time.Sleep(retryInterval) // Wait past the new retryInterval
 	assertCalls(t, obj, 4)
 }
+
+func TestBoundedFrequencyRunner_RunAfterStop(t *testing.T) {
+	runner := NewBoundedFrequencyRunner("test-runner-stop", func() error { return nil }, time.Millisecond, time.Millisecond, time.Hour)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runner.Loop(stop)
+	}()
+	close(stop)
+	<-done
+
+	// Must neither panic on a closed channel nor block after Loop exits.
+	runner.Run()
+	runner.Run()
+}

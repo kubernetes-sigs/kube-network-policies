@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"time"
 
 	nfqueue "github.com/florianl/go-nfqueue/v2"
@@ -170,7 +171,64 @@ type Controller struct {
 	syncRunner   *runner.BoundedFrequencyRunner
 	connRunner   *runner.BoundedFrequencyRunner
 
+	// syncMu serializes nftables rule syncs, set-only syncs, and shutdown so
+	// they do not race with each other or with nftables.Conn.AddSet.
+	syncMu      sync.Mutex
+	rulesSynced bool
+	divertAll   bool
+	stopped     bool
+
 	nfq *nfqueue.Nfqueue
+}
+
+// SyncPodIPSets replaces only the pod IP nftables sets with the current
+// managed IPs (FlushSet + SetAddElements) in one transaction without flushing
+// the table or rewriting rules. It is a no-op before the initial rule sync,
+// after Shutdown, or while all traffic is already diverted. If the kernel
+// reports that the table or sets are missing (ENOENT), it runs a full atomic
+// rule and set sync; on other errors (or if ctx is canceled while active) it
+// schedules an asynchronous retry via syncRunner.
+func (c *Controller) SyncPodIPSets(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		c.syncRunner.Run()
+		return err
+	}
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	if c.stopped || !c.rulesSynced || c.divertAll {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		c.syncRunner.Run()
+		return err
+	}
+
+	allPodIPs, divertAll, err := c.policyEngine.GetManagedIPs(ctx)
+	if err != nil {
+		c.syncRunner.Run()
+		return err
+	}
+	if divertAll {
+		if err := c.syncNFTablesRulesWithIPsLocked(ctx, allPodIPs, divertAll); err != nil {
+			c.syncRunner.Run()
+			return err
+		}
+		return nil
+	}
+
+	if err := c.writePodIPSets(allPodIPs); err != nil {
+		if network.IsNetlinkRejection(err) && errors.Is(err, unix.ENOENT) {
+			klog.V(2).InfoS("pod IP sets missing, running full sync", "error", err)
+			if fullErr := c.syncNFTablesRulesWithIPsLocked(ctx, allPodIPs, divertAll); fullErr != nil {
+				c.syncRunner.Run()
+				return fullErr
+			}
+			return nil
+		}
+		c.syncRunner.Run()
+		return err
+	}
+	return nil
 }
 
 // Run will not return until stopCh is closed. workers determines how many
@@ -224,6 +282,9 @@ func (c *Controller) Run(ctx context.Context) error {
 	if err := c.syncNFTablesRules(ctx); err != nil {
 		// Log the error but don't block startup. The runner will retry.
 		logger.Error(err, "initial nftables sync failed")
+		if ctx.Err() == nil {
+			c.syncRunner.Run()
+		}
 	}
 
 	var flags uint32
@@ -363,6 +424,11 @@ func (c *Controller) openQueue(ctx context.Context, config *nfqueue.Config, fn n
 // Shutdown handles graceful shutdown of the controller.
 func (c *Controller) Shutdown(ctx context.Context) {
 	klog.Info("Shutting down controller logic")
+
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	c.stopped = true
+	c.rulesSynced = false
 
 	// On shutdown, we need to decide whether to clean up nftables rules.
 	// - If we clean up, there's a traffic gap during upgrades.
@@ -506,6 +572,19 @@ func (c *Controller) firewallEnforcer(ctx context.Context) error {
 // and check if network policies must apply.
 // TODO: We can divert only the traffic affected by network policies using a set in nftables or an IPset.
 func (c *Controller) syncNFTablesRules(ctx context.Context) error {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	if c.stopped {
+		return nil
+	}
+	allPodIPs, divertAll, err := c.policyEngine.GetManagedIPs(ctx)
+	if err != nil {
+		return err
+	}
+	return c.syncNFTablesRulesWithIPsLocked(ctx, allPodIPs, divertAll)
+}
+
+func (c *Controller) syncNFTablesRulesWithIPsLocked(ctx context.Context, allPodIPs []netip.Addr, divertAll bool) error {
 	logger := klog.FromContext(ctx).WithName("nftables-sync")
 
 	logger.Info("Syncing nftables rules")
@@ -514,74 +593,36 @@ func (c *Controller) syncNFTablesRules(ctx context.Context) error {
 		logger.Info("Syncing nftables rules", "elapsed", time.Since(start))
 	}()
 
-	allPodIPs, divertAll, err := c.policyEngine.GetManagedIPs(ctx)
-	if err != nil {
-		return err
-	}
-
 	// Replace the rules in place: the table and its base chains are kept, so
 	// their netfilter hooks stay registered. Deleting a base chain makes the
 	// kernel drop every packet waiting in any nfqueue of the network namespace.
 	// https://wiki.nftables.org/wiki-nftables/index.php/Atomic_rule_replacement
-	err = c.writeNFTablesRules(ctx, allPodIPs, divertAll, false)
-	if err == nil {
-		return nil
-	}
-	if !network.IsNetlinkRejection(err) {
-		// The kernel reply was not read, the batch may have been committed.
-		// The runner retries the sync later, in place again.
-		return err
-	}
-	// The kernel rejected the transaction and applied nothing. A base chain or
-	// set left by a previous version with another definition can not be
-	// updated in place, recreating the table is the only way out. If the error
-	// has another cause the second transaction is rejected as well and, again,
-	// nothing is applied.
-	logger.Info("nftables rules can not be updated in place, recreating the table", "error", err)
-	if err := c.writeNFTablesRules(ctx, allPodIPs, divertAll, true); err != nil {
-		return err
-	}
-	logger.Info("nftables table recreated, any packet waiting in an nfqueue of the namespace was dropped")
-	return nil
-}
-
-// replaceSet replaces the elements of a set, which flushing its table does not touch.
-func replaceSet(nft *nftables.Conn, set *nftables.Set, elements []nftables.SetElement) error {
-	if err := nft.AddSet(set, nil); err != nil {
-		return fmt.Errorf("failed to add Set %s : %v", set.Name, err)
-	}
-	nft.FlushSet(set)
-	if len(elements) > 0 {
-		if err := nft.SetAddElements(set, elements); err != nil {
-			return fmt.Errorf("failed to add elements to Set %s : %v", set.Name, err)
+	if err := c.writeNFTablesRules(ctx, allPodIPs, divertAll, false); err != nil {
+		if !network.IsNetlinkRejection(err) {
+			// The kernel reply was not read, the batch may have been committed.
+			// The runner retries the sync later, in place again.
+			return err
 		}
+		// The kernel rejected the transaction and applied nothing. A base chain or
+		// set left by a previous version with another definition can not be
+		// updated in place, recreating the table is the only way out. If the error
+		// has another cause the second transaction is rejected as well and, again,
+		// nothing is applied.
+		logger.Info("nftables rules can not be updated in place, recreating the table", "error", err)
+		if err := c.writeNFTablesRules(ctx, allPodIPs, divertAll, true); err != nil {
+			return err
+		}
+		logger.Info("nftables table recreated, any packet waiting in an nfqueue of the namespace was dropped")
 	}
+	c.rulesSynced, c.divertAll = true, divertAll
 	return nil
 }
 
-// writeNFTablesRules sends the whole ruleset in one transaction. With recreate
-// the table is deleted and created again in the same transaction, otherwise
-// its rules are flushed and the base chains kept.
-func (c *Controller) writeNFTablesRules(ctx context.Context, allPodIPs []netip.Addr, divertAll bool, recreate bool) error {
-	logger := klog.FromContext(ctx).WithName("nftables-sync")
-
-	nft, err := nftables.New()
-	if err != nil {
-		return fmt.Errorf("can not start nftables:%v", err)
-	}
+func (c *Controller) podIPSets() (*nftables.Set, *nftables.Set) {
 	table := &nftables.Table{
 		Name:   c.config.NFTableName,
 		Family: nftables.TableFamilyINet,
 	}
-	nft.AddTable(table)
-	if recreate {
-		nft.DelTable(table)
-		nft.AddTable(table)
-	} else {
-		nft.FlushTable(table)
-	}
-
-	// add set with IPs impacted by network policies
 	v4Set := &nftables.Set{
 		Table:   table,
 		Name:    podV4IPsSet,
@@ -592,24 +633,82 @@ func (c *Controller) writeNFTablesRules(ctx context.Context, allPodIPs []netip.A
 		Name:    podV6IPsSet,
 		KeyType: nftables.TypeIP6Addr,
 	}
-	if !divertAll {
-		var elementsV4, elementsV6 []nftables.SetElement
-		for _, ip := range allPodIPs {
-			if ip.Is4() {
-				elementsV4 = append(elementsV4, nftables.SetElement{
-					Key: ip.AsSlice(),
-				})
-			} else if ip.Is6() {
-				elementsV6 = append(elementsV6, nftables.SetElement{
-					Key: ip.AsSlice(),
-				})
+	return v4Set, v6Set
+}
+
+// queuePodIPSets queues FlushSet and SetAddElements for both pod IP sets onto
+// nft so the caller's nft.Flush() replaces their elements atomically.
+func queuePodIPSets(nft *nftables.Conn, v4Set, v6Set *nftables.Set, allPodIPs []netip.Addr) error {
+	var elementsV4, elementsV6 []nftables.SetElement
+	for _, ip := range allPodIPs {
+		if !ip.IsValid() {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.Is4() {
+			elementsV4 = append(elementsV4, nftables.SetElement{Key: ip.AsSlice()})
+		} else if ip.Is6() {
+			elementsV6 = append(elementsV6, nftables.SetElement{Key: ip.AsSlice()})
+		}
+	}
+	for _, item := range []struct {
+		set      *nftables.Set
+		elements []nftables.SetElement
+	}{
+		{v4Set, elementsV4},
+		{v6Set, elementsV6},
+	} {
+		nft.FlushSet(item.set)
+		if len(item.elements) > 0 {
+			if err := nft.SetAddElements(item.set, item.elements); err != nil {
+				return fmt.Errorf("failed to add elements to Set %s: %w", item.set.Name, err)
 			}
 		}
+	}
+	return nil
+}
 
-		if err := replaceSet(nft, v4Set, elementsV4); err != nil {
-			return err
+func (c *Controller) writePodIPSets(allPodIPs []netip.Addr) error {
+	nft, err := nftables.New()
+	if err != nil {
+		return fmt.Errorf("can not start nftables: %w", err)
+	}
+	v4Set, v6Set := c.podIPSets()
+	if err := queuePodIPSets(nft, v4Set, v6Set, allPodIPs); err != nil {
+		return err
+	}
+	return nft.Flush()
+}
+
+// writeNFTablesRules sends the whole ruleset (including set declarations and
+// elements) in one atomic transaction. With recreate the table is deleted and
+// created again in the same transaction, otherwise its rules are flushed and
+// the base chains kept.
+func (c *Controller) writeNFTablesRules(ctx context.Context, allPodIPs []netip.Addr, divertAll bool, recreate bool) error {
+	logger := klog.FromContext(ctx).WithName("nftables-sync")
+
+	nft, err := nftables.New()
+	if err != nil {
+		return fmt.Errorf("can not start nftables:%v", err)
+	}
+	v4Set, v6Set := c.podIPSets()
+	table := v4Set.Table
+	nft.AddTable(table)
+	if recreate {
+		nft.DelTable(table)
+		nft.AddTable(table)
+	} else {
+		nft.FlushTable(table)
+	}
+
+	// Always create and populate the sets before adding rules that reference them.
+	if !divertAll {
+		for _, set := range []*nftables.Set{v4Set, v6Set} {
+			if err := nft.AddSet(set, nil); err != nil {
+				return fmt.Errorf("failed to add Set %s : %v", set.Name, err)
+			}
 		}
-		if err := replaceSet(nft, v6Set, elementsV6); err != nil {
+		if err := queuePodIPSets(nft, v4Set, v6Set, allPodIPs); err != nil {
 			return err
 		}
 	}
