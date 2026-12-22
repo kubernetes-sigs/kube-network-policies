@@ -54,8 +54,8 @@ func (o *Options) AddFlags(fs *flag.FlagSet) {
 	}
 }
 
-// Start starts the common application components.
-func Start(ctx context.Context, policyEngine *networkpolicy.PolicyEngine, dpConfig dataplane.Config, opts *Options) {
+// Start starts the common application components and returns the dataplane controller.
+func Start(ctx context.Context, policyEngine *networkpolicy.PolicyEngine, dpConfig dataplane.Config, opts *Options) *dataplane.Controller {
 	logger := klog.FromContext(ctx)
 
 	printVersion()
@@ -91,6 +91,7 @@ func Start(ctx context.Context, policyEngine *networkpolicy.PolicyEngine, dpConf
 			utilruntime.HandleError(fmt.Errorf("dataplane controller failed: %w", err))
 		}
 	}()
+	return networkPolicyController
 }
 
 func printVersion() {

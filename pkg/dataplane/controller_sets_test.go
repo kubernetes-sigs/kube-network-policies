@@ -13,6 +13,10 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/nftables"
 	"golang.org/x/sys/unix"
+	v1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 
@@ -337,4 +341,188 @@ func testController_SyncPodIPSets(t *testing.T) {
 	if hasPostroutingChain(t, cfg.NFTableName) {
 		t.Fatalf("table %s recreated after Shutdown", cfg.NFTableName)
 	}
+}
+
+type fakeLocalResolver struct {
+	mu       sync.Mutex
+	pods     []*api.PodInfo
+	onChange func(context.Context)
+}
+
+func (f *fakeLocalResolver) LookupPod(ip string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.pods {
+		if slices.Contains(p.IPs, ip) {
+			return p.UID, true
+		}
+	}
+	return "", false
+}
+
+func (f *fakeLocalResolver) GetPodInfoByIP(ip string) (*api.PodInfo, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.pods {
+		if slices.Contains(p.IPs, ip) {
+			return p, true
+		}
+	}
+	return nil, false
+}
+
+func (f *fakeLocalResolver) ListPods() []*api.PodInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*api.PodInfo(nil), f.pods...)
+}
+
+func (f *fakeLocalResolver) SetOnChange(fn func(context.Context)) {
+	f.mu.Lock()
+	f.onChange = fn
+	f.mu.Unlock()
+}
+
+func (f *fakeLocalResolver) startPod(ctx context.Context, name, uid string, labels map[string]string, ips ...string) {
+	pod := &api.PodInfo{
+		Name:      name,
+		Namespace: &api.Namespace{Name: "default"},
+		Node:      &api.Node{Name: "testnode"},
+		UID:       uid,
+		Labels:    labels,
+		IPs:       ips,
+	}
+	f.mu.Lock()
+	f.pods = append(f.pods, pod)
+	cb := f.onChange
+	f.mu.Unlock()
+	if cb != nil {
+		cb(ctx)
+	}
+}
+
+func (f *fakeLocalResolver) stopPod(ctx context.Context, uid string) {
+	f.mu.Lock()
+	var removed bool
+	f.pods = slices.DeleteFunc(f.pods, func(p *api.PodInfo) bool {
+		if p.UID == uid {
+			removed = true
+			return true
+		}
+		return false
+	})
+	cb := f.onChange
+	f.mu.Unlock()
+	if removed && cb != nil {
+		cb(ctx)
+	}
+}
+
+func TestController_LocalPodInformer(t *testing.T) {
+	if !unpriviledUserns() {
+		t.Skip("Test requires unprivileged user namespaces")
+	}
+	execInUserns(t, testController_LocalPodInformer, syscall.CLONE_NEWNET)
+}
+
+func testController_LocalPodInformer(t *testing.T) {
+	factory := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
+	basePodInformer := factory.Core().V1().Pods()
+	nsInformer := factory.Core().V1().Namespaces()
+	npInformer := factory.Networking().V1().NetworkPolicies()
+
+	if err := npInformer.Informer().GetStore().Add(&networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "select-managed", Namespace: "default"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "managed"}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	managed := map[string]string{"app": "managed"}
+	unmanaged := map[string]string{"app": "other"}
+
+	pendingPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "default", UID: types.UID("uid-pending"), Labels: managed},
+		Spec:       v1.PodSpec{NodeName: "testnode"},
+		Status:     v1.PodStatus{Phase: v1.PodPending},
+	}
+	staleManaged := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "stale-managed", Namespace: "default", UID: types.UID("uid-stale-managed"), Labels: managed},
+		Spec:       v1.PodSpec{NodeName: "testnode"},
+		Status:     v1.PodStatus{Phase: v1.PodRunning, PodIP: "10.0.0.50", PodIPs: []v1.PodIP{{IP: "10.0.0.50"}}},
+	}
+	for _, p := range []*v1.Pod{pendingPod, staleManaged} {
+		if err := basePodInformer.Informer().GetIndexer().Add(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	local := &fakeLocalResolver{}
+	localPodInformer, err := podinfo.NewLocalPodInformer(basePodInformer, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := podinfo.NewInformerProvider(basePodInformer, nsInformer, nil, local, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eval := networkpolicy.NewStandardNetworkPolicy("testnode", nsInformer, localPodInformer, npInformer)
+	engine := networkpolicy.NewPolicyEngine(provider, []api.PolicyEvaluator{eval})
+	cfg := Config{QueueID: 102, FailOpen: true, NFTableName: "test-local-pod-informer"}
+	c, err := NewController(engine, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	defer c.cleanNFTablesRules(ctx)
+
+	local.SetOnChange(func(syncCtx context.Context) {
+		if err := c.SyncPodIPSets(syncCtx); err != nil {
+			t.Errorf("SyncPodIPSets() error = %v", err)
+		}
+	})
+
+	// 1. Pre-existing local sandbox and cached managed pod are picked up on initial sync.
+	local.startPod(ctx, "pre", "uid-pre", managed, "10.0.0.1")
+	if err := c.syncNFTablesRules(ctx); err != nil {
+		t.Fatalf("syncNFTablesRules() error = %v", err)
+	}
+	expectSetElements(t, cfg.NFTableName, podV4IPsSet, "10.0.0.1", "10.0.0.50")
+	expectSetElements(t, cfg.NFTableName, podV6IPsSet)
+	handlesBefore := chainHandles(t, cfg.NFTableName)
+
+	// 2. Pending informer pod and brand-new dual-stack pod enter sets immediately without mutating cache.
+	local.startPod(ctx, "pending", "uid-pending", managed, "10.0.0.2")
+	local.startPod(ctx, "brandnew", "uid-new", managed, "10.0.0.3", "fd00::3")
+	expectSetElements(t, cfg.NFTableName, podV4IPsSet, "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.50")
+	expectSetElements(t, cfg.NFTableName, podV6IPsSet, "fd00::3")
+	if len(pendingPod.Status.PodIPs) != 0 {
+		t.Errorf("cached pendingPod was mutated: %v", pendingPod.Status.PodIPs)
+	}
+	if diff := cmp.Diff(handlesBefore, chainHandles(t, cfg.NFTableName)); diff != "" {
+		t.Errorf("set update altered table or chain handles (-before +after):\n%s", diff)
+	}
+
+	// 3. Unmanaged pod never enters sets, and taking over a stale managed pod's IP removes it immediately.
+	local.startPod(ctx, "other", "uid-other", unmanaged, "10.0.0.50", "10.0.0.99", "fd00::99")
+	expectSetElements(t, cfg.NFTableName, podV4IPsSet, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+	expectSetElements(t, cfg.NFTableName, podV6IPsSet, "fd00::3")
+
+	// 4. Stopping sandboxes removes their IPs immediately.
+	local.stopPod(ctx, "uid-pre")
+	local.stopPod(ctx, "uid-pending")
+	expectSetElements(t, cfg.NFTableName, podV4IPsSet, "10.0.0.3")
+	expectSetElements(t, cfg.NFTableName, podV6IPsSet, "fd00::3")
+
+	// 5. External table wipe recovers both sets and postrouting chain synchronously on next start.
+	c.cleanNFTablesRules(ctx)
+	local.startPod(ctx, "recover", "uid-recover", managed, "10.0.0.4")
+	if !hasPostroutingChain(t, cfg.NFTableName) {
+		t.Fatalf("postrouting chain not restored after table wipe")
+	}
+	expectSetElements(t, cfg.NFTableName, podV4IPsSet, "10.0.0.3", "10.0.0.4")
+	expectSetElements(t, cfg.NFTableName, podV6IPsSet, "fd00::3")
 }

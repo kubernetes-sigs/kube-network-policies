@@ -132,14 +132,23 @@ func run() int {
 	// the containers start running, so policies can be enforced without race conditions.
 	// It decides which local Pod owns an IP, the apiserver view of the IPs is late and
 	// outlives the Pod, so it is passed apart from the other resolvers.
-	var localResolver podinfo.LocalResolver
+	var (
+		localResolver podinfo.LocalResolver
+		nriIPResolver *nri.NRIResolver
+	)
 	if !opts.DisableNRI {
-		nriIPResolver, err := nri.NewNRIResolver(ctx, nodeName, nsInformer)
+		r, err := nri.NewNRIResolver(ctx, nodeName, nsInformer)
 		if err != nil {
 			klog.Infof("failed to create NRI plugin, using apiserver information only: %v", err)
 		} else {
-			localResolver = nriIPResolver
+			nriIPResolver = r
+			localResolver = r
 		}
+	}
+
+	localPodInformer, err := podinfo.NewLocalPodInformer(podInformer, localResolver)
+	if err != nil {
+		klog.Fatalf("Failed to create local pod informer: %v", err)
 	}
 
 	// Create the pod info provider to obtain the Pod information
@@ -171,13 +180,23 @@ func run() int {
 	evaluators = append(evaluators, networkpolicy.NewStandardNetworkPolicy(
 		nodeName,
 		nsInformer,
-		podInformer,
+		localPodInformer,
 		networkPolicyInfomer,
 	))
 
 	informersFactory.Start(ctx.Done())
 
-	cmd.Start(ctx, networkpolicy.NewPolicyEngine(podInfoProvider, evaluators), dpCfg, opts)
+	controller := cmd.Start(ctx, networkpolicy.NewPolicyEngine(podInfoProvider, evaluators), dpCfg, opts)
+	if nriIPResolver != nil {
+		syncSets := func(syncCtx context.Context) {
+			if err := controller.SyncPodIPSets(syncCtx); err != nil {
+				klog.ErrorS(err, "syncing nftables pod IP sets failed")
+			}
+		}
+		nriIPResolver.SetOnChange(syncSets)
+		// Catch any sandbox change that raced between initial sync and SetOnChange.
+		syncSets(ctx)
+	}
 
 	<-ctx.Done()
 	logger.Info("Received termination signal, starting cleanup...")
