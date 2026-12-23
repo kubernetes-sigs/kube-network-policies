@@ -13,6 +13,8 @@ serviceAccount:
 daemonset:
   annotations: {}
   labels: {}
+  # Name of an existing PriorityClass. Set to "" to leave it unset.
+  priorityClassName: system-node-critical
   nodeSelector:
     kubernetes.io/os: linux
   tolerations:

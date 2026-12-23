@@ -68,6 +68,7 @@ spec:
         k8s-app: kube-network-policies
     spec:
       hostNetwork: true
+      priorityClassName: system-node-critical
       dnsPolicy: ClusterFirst
       nodeSelector:
         kubernetes.io/os: linux
