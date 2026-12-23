@@ -61,8 +61,6 @@ weight = 4
 home = ["HTML"]
 
 [params]
-privacy_policy = "https://policies.google.com/privacy"
-
 # First one is picked as the Twitter card image if not set on page.
 # images = ["images/project-illustration.png"]
 
@@ -86,7 +84,7 @@ offlineSearch = false
 prism_syntax_highlighting = false
 
 [params.copyright]
-  authors = "Google LLC | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0) | "
+  authors = "The Kubernetes Authors | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0) | "
   from_year = 2024
 
 # User interface configuration

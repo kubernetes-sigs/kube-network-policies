@@ -4,14 +4,18 @@ on:
   pull_request:
     branches:
       - main
-      - master
+
+permissions:
+  contents: read
 
 jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v5.3.0
@@ -19,4 +23,59 @@ jobs:
           python-version: '3.11'
 
       - name: Validate Images
-        run: python3 hack/image-promoter/promote-images.py --check
+        run: |
+          python3 - <<'EOF'
+          import glob
+          import re
+          import sys
+          import urllib.request
+
+          images = set()
+          for path in sorted(glob.glob("install*.yaml")):
+              with open(path, "r") as f:
+                  for match in re.finditer(r"^\s*image:\s*[\"']?([^\"'\s#]+)[\"']?", f.read(), re.MULTILINE):
+                      images.add(match.group(1))
+
+          for path in sorted(glob.glob("charts/*/values.yaml")):
+              with open(path, "r") as f:
+                  content = f.read()
+              repo = re.search(r"^\s*repository:\s*[\"']?([^\"'\s#]+)[\"']?", content, re.MULTILINE)
+              tag = re.search(r"^\s*tag:\s*[\"']?([^\"'\s#]+)[\"']?", content, re.MULTILINE)
+              if repo and tag:
+                  images.add(f"{repo.group(1)}:{tag.group(1)}")
+
+          if not images:
+              print("No manifest images found.", file=sys.stderr)
+              sys.exit(1)
+
+          accept = ", ".join([
+              "application/vnd.docker.distribution.manifest.v2+json",
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.oci.image.manifest.v1+json",
+          ])
+
+          failed = False
+          for img in sorted(images):
+              host, rest = img.split("/", 1) if "/" in img else ("index.docker.io", img)
+              if "@" in rest:
+                  repo, ref = rest.split("@", 1)
+              elif ":" in rest:
+                  repo, ref = rest.rsplit(":", 1)
+              else:
+                  repo, ref = rest, "latest"
+
+              url = f"https://{host}/v2/{repo}/manifests/{ref}"
+              req = urllib.request.Request(url, method="HEAD", headers={"Accept": accept})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      digest = resp.info().get("Docker-Content-Digest")
+                  if not digest:
+                      raise RuntimeError("missing Docker-Content-Digest header")
+                  print(f"OK   {img} ({digest})")
+              except Exception as err:
+                  print(f"FAIL {img}: {err}", file=sys.stderr)
+                  failed = True
+
+          if failed:
+              sys.exit(1)
+          EOF

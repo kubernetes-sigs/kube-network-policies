@@ -17,12 +17,12 @@ To solve this, `kube-network-policies` integrates with the official [Kubernetes 
 ### v1beta1
 - **CRD:** `ClusterNetworkPolicy` (`policy.networking.k8s.io/v1beta1`) — storage version
 - **Plugin:** `plugins/npa-v1beta1`
-- **Binary Variant:** `kube-network-policies-npa-v1beta1`
+- **Binary Variant:** `kube-network-policies-npa-v1beta1` (default in `install-cnp.yaml` starting with `v1.2.0`)
 
 ### v1alpha2
 - **CRD:** `ClusterNetworkPolicy` (`policy.networking.k8s.io/v1alpha2`) — serving version
 - **Plugin:** `plugins/npa-v1alpha2`
-- **Binary Variant:** `kube-network-policies-npa-v1alpha2` (deployed via `install-cnp.yaml`)
+- **Binary Variant:** `kube-network-policies-npa-v1alpha2` (backward-compatibility serving version)
 
 Both versions share an identical schema and are evaluated the same way in the policy pipeline, using a unified `ClusterNetworkPolicy` resource to represent rules at different **Tiers**.
 
@@ -35,19 +35,19 @@ When a network packet enters the userspace policy engine, it is processed sequen
 ```mermaid
 graph TD
     Packet[Packet Intercepted] --> Logging[1. Logging Evaluator]
-    Logging -->|Next| ANP[2. Admin Network Policy / AdminTier]
-    ANP -->|Verdict: Accept/Deny| Action1[Enforce & Exit]
-    ANP -->|Next/Pass| NP[3. Standard Network Policy]
+    Logging -->|Next| CNPAdmin["2. Cluster Network Policy (AdminTier)"]
+    CNPAdmin -->|Verdict: Accept/Deny| Action1[Enforce & Exit]
+    CNPAdmin -->|Next/Pass| NP[3. Standard Network Policy]
     NP -->|Verdict: Accept/Deny| Action2[Enforce & Exit]
-    NP -->|Next/Pass| BANP[4. Baseline Admin Network Policy / BaselineTier]
-    BANP -->|Verdict: Accept/Deny| Action3[Enforce & Exit]
-    BANP -->|Next/Pass| Default[5. Cluster Default: Allow]
+    NP -->|Next/Pass| CNPBaseline["4. Cluster Network Policy (BaselineTier)"]
+    CNPBaseline -->|Verdict: Accept/Deny| Action3[Enforce & Exit]
+    CNPBaseline -->|Next/Pass| Default[5. Cluster Default: Allow]
 ```
 
 1. **Logging Evaluator:** If `-v=4` is enabled, this logs the packet details first.
-2. **Admin Network Policy (`AdminTier`):** Administrator-defined guardrails. If a rule matches and its action is `Accept` or `Deny`, the packet is immediately resolved and no further policies are checked. If the action is `Pass` (or no rule matches), it goes to the next stage.
+2. **Cluster Network Policy (`AdminTier`):** Administrator-defined guardrails. If a rule matches and its action is `Accept` or `Deny`, the packet is immediately resolved and no further policies are checked. If the action is `Pass` (or no rule matches), it goes to the next stage.
 3. **Standard Network Policy:** Developer-defined namespace rules. If a policy selects the pod, the standard `NetworkPolicy` logic evaluates it (allowing or denying). If no policy selects the pod, it behaves as `Pass`.
-4. **Baseline Admin Network Policy (`BaselineTier`):** Default security postures defined by administrators. These rules are only evaluated if all preceding stages passed.
+4. **Cluster Network Policy (`BaselineTier`):** Default security postures defined by administrators. These rules are only evaluated if all preceding stages passed.
 
 ---
 
@@ -55,11 +55,11 @@ graph TD
 
 In standard mode, `kube-network-policies` optimizes performance by only intercepting packets for pods that are explicitly targeted by at least one active standard `NetworkPolicy` (the agent programs an optimized IP set in `nftables`).
 
-However, when **Admin Network Policies** or **Baseline Admin Network Policies** are enabled, this optimization is disabled, and **all traffic** on the node is diverted to userspace (`divertAll = true`). This is because:
-1. Admin policies can target namespaces or pod groups dynamically across the entire cluster.
-2. Baseline policies must apply to *all* pods that don't have standard network policies targeting them.
+However, when **Cluster Network Policies** (`AdminTier` and `BaselineTier`) are enabled, this optimization is disabled, and **all traffic** on the node is diverted to userspace (`divertAll = true`). This is because:
+1. Admin-tier policies can target namespaces or pod groups dynamically across the entire cluster.
+2. Baseline-tier policies must apply to *all* pods that don't have standard network policies targeting them.
 
-To guarantee correctness, every packet must be evaluated by the userspace agent to check if an Admin or Baseline policy should accept or drop it.
+To guarantee correctness, every packet must be evaluated by the userspace agent to check if an `AdminTier` or `BaselineTier` policy should accept or drop it.
 
 ---
 

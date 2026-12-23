@@ -30,13 +30,13 @@ Depending on your cluster size, requirements, and policy choices, you can select
 * **Target Image:** `registry.k8s.io/networking/kube-network-policies:<tag>-npa-v1beta1`
 * **Description:** Extends the standard agent to support the Kubernetes `ClusterNetworkPolicy` API (`v1beta1`, the storage version). It evaluates `ClusterNetworkPolicy` rules at the `Admin` and `Baseline` tiers using a userspace pipeline, and runs a built-in DNS/Domain cache to resolve egress domain-name rules.
 * **Resource Cost:** Similar to standard, but intercepts all traffic (`divertAll = true`) because baseline-tier policies can apply globally across the cluster.
-* **Deployment Manifest:** `install-cnp.yaml`
+* **Deployment Manifest:** `install-cnp.yaml` (default starting with `v1.2.0`)
 
 ### 3. `npa-v1alpha2` (ClusterNetworkPolicy — serving version)
 * **Target Image:** `registry.k8s.io/networking/kube-network-policies:<tag>-npa-v1alpha2`
 * **Description:** Same as `npa-v1beta1`, but built against the `v1alpha2` serving version of `ClusterNetworkPolicy` for backward compatibility.
 * **Resource Cost:** Same as `npa-v1beta1`.
-* **Deployment Manifest:** `install-cnp.yaml`
+* **Deployment Manifest:** `install-cnp.yaml` (override the container image tag to `<tag>-npa-v1alpha2`)
 
 ### 4. `iptracker`
 * **Target Image:** `registry.k8s.io/networking/kube-network-policies:<tag>-iptracker`
@@ -74,6 +74,7 @@ When deploying `kube-network-policies` or `kube-ip-tracker`, you can pass the fo
 | Flag | Default | Description |
 |---|---|---|
 | `--listen-address` | `http://0.0.0.0:19090` | The address the gRPC cache server listens on. |
+| `--kubeconfig` | `""` | Path to a kubeconfig file. If empty, uses in-cluster service account credentials. |
 | `--etcd-dir` | `./ipcache.etcd` | Directory where the embedded etcd server stores its state database. |
 | `--tls-ca-file` | `""` | TLS CA file for client validation. |
 | `--tls-cert-file` | `""` | TLS certificate file. |

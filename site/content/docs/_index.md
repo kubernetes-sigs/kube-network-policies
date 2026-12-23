@@ -13,9 +13,3 @@ weight: 1150
 - **High Efficiency Selective Capture:** Avoids intercepting all traffic by dynamically identifying and capturing only packets belonging to pods targeted by active policies.
 - **Structured JSON Logging:** Offers rich diagnostics, allowing deep troubleshooting of network policy decisions using tools like `jq`.
 - **Flexible Extensibility:** Built on a pipeline of `PolicyEvaluator` plugins, making it simple to add custom validation logic.
-
-## Disclaimer
-
-This is not an officially supported Google product. This project is not
-eligible for the [Google Open Source Software Vulnerability Rewards
-Program](https://bughunters.google.com/open-source-security).

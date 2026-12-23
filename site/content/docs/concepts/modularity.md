@@ -25,12 +25,12 @@ The `Verdict` returned by each evaluator can be one of the following:
 
 ## The Pipeline Order
 
-When a packet is evaluated, it is processed sequentially by a pipeline of policy evaluators. The order is crucial, especially for Admin Network Policies:
+When a packet is evaluated, it is processed sequentially by a pipeline of policy evaluators. The order is crucial, especially for Cluster Network Policies:
 
 1. **Logging Evaluator** (if `-v=4` is enabled): Emits a structured log of the packet being evaluated.
-2. **Admin Network Policy (ANP)** (`ClusterNetworkPolicy` at `AdminTier`): Enforces administrator-defined policies that take precedence over user-defined rules.
+2. **Cluster Network Policy (`AdminTier`)**: Enforces administrator-defined policies that take precedence over user-defined rules.
 3. **Standard Network Policy** (`StandardNetworkPolicy`): Enforces normal Kubernetes `NetworkPolicies` defined by namespace owners.
-4. **Baseline Admin Network Policy (BANP)** (`ClusterNetworkPolicy` at `BaselineTier`): Enforces baseline default rules that only take effect if no prior policy accepted or denied the traffic.
+4. **Cluster Network Policy (`BaselineTier`)**: Enforces baseline default rules that only take effect if no prior policy accepted or denied the traffic.
 
 If a packet runs through the entire pipeline and receives a `VerdictNext` from all evaluators, the default behavior of the cluster (typically to allow) is applied.
 
@@ -67,6 +67,6 @@ When deployed alongside another CNI with network policy support, the cluster wil
 
 This coexistence enables several operational advantages:
 - **Incremental Migration:** You can introduce `kube-network-policies` to an existing cluster to gradually transition policies without turning off the current implementation.
-- **Separation of Concerns:** Administrators can use `kube-network-policies` specifically to enforce cluster-wide Admin Network Policies (ANPs) and Baseline Admin Network Policies (BANPs) at the host layer, while leaving application developers to manage standard namespaces policies through the primary CNI.
+- **Separation of Concerns:** Administrators can use `kube-network-policies` specifically to enforce cluster-wide `ClusterNetworkPolicy` rules (`AdminTier` and `BaselineTier`) at the host layer, while leaving application developers to manage standard namespace policies through the primary CNI.
 - **Non-Disruptive Auditing:** You can run the agent alongside your main CNI with `--log-verdicts=all` to audit traffic decisions and collect rich userspace JSON logs without altering the primary CNI's data path.
 
