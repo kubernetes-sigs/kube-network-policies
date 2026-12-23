@@ -218,7 +218,9 @@ func run() int {
 	informersFactory.Start(ctx.Done())
 	npaInformerFactory.Start(ctx.Done())
 
-	cmd.Start(ctx, networkpolicy.NewPolicyEngine(podInfoProvider, evaluators), dpCfg, opts)
+	policyEngine := networkpolicy.NewPolicyEngine(podInfoProvider, evaluators)
+	policyEngine.SetNodeName(nodeName)
+	cmd.Start(ctx, policyEngine, dpCfg, opts)
 
 	<-ctx.Done()
 	logger.Info("Received termination signal, starting cleanup...")
