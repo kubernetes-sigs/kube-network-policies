@@ -6,7 +6,7 @@
 
 Every merge to `main` triggers the Prow postsubmit job `post-kube-network-policies-image` (defined in `kubernetes/test-infra` at `config/jobs/image-pushing/k8s-staging-kube-network-policies.yaml`). That job runs `cloudbuild.yaml` -> `make release` and pushes multi-architecture images (`linux/amd64`, `linux/arm64`, `linux/s390x`) to `gcr.io/k8s-staging-networking`.
 
-> **Important:** Wait for `post-kube-network-policies-image` to finish on the target commit on `main` **before** creating the Git tag. `Makefile` computes the staging tag with `$(date +v%Y%m%d)-$(git describe --always --dirty)`, which produces `vYYYYMMDD-<7-char-sha>` (UTC build date) when the commit is not yet tagged.
+> **Important:** Wait for `post-kube-network-policies-image` to finish on the target commit on `main` **before** creating the Git tag. `Makefile` computes the staging tag with `$(date +v%Y%m%d)-$(git describe --always --dirty)`, which produces `vYYYYMMDD-<git-describe>` (for example `v20261223-v1.1.3-58-g02bde0f` or `v20261223-02bde0f`, UTC build date) when the commit is not yet tagged.
 
 Check the `images-push` target in `Makefile` as the source of truth for all published image variants. Today it builds 5 images:
 
@@ -22,7 +22,7 @@ Resolve the staging tag and fetch the manifest list digest for each variant (kee
 
 ```sh
 SHORT_SHA="$(git rev-parse --short=7 <COMMIT>)"
-STAGING_TAG="$(crane ls gcr.io/k8s-staging-networking/kube-network-policies | grep -E "^v[0-9]{8}-${SHORT_SHA}$" | tail -n 1)"
+STAGING_TAG="$(crane ls gcr.io/k8s-staging-networking/kube-network-policies | grep -E "^v[0-9]{8}-.*${SHORT_SHA}$" | tail -n 1)"
 for img in \
   "gcr.io/k8s-staging-networking/kube-network-policies:${STAGING_TAG}" \
   "gcr.io/k8s-staging-networking/kube-network-policies:${STAGING_TAG}-npa-v1beta1" \
