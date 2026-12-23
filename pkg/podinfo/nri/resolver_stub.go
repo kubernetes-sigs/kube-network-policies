@@ -12,6 +12,7 @@ import (
 )
 
 var _ podinfo.IPResolver = &NRIResolver{}
+var _ podinfo.LocalPodLister = &NRIResolver{}
 var _ api.PodInfoProvider = &NRIResolver{}
 
 // NRIResolver is a stub implementation of the NRI-based resolver for non-Linux platforms.
@@ -31,3 +32,11 @@ func (p *NRIResolver) LookupPod(ip string) (string, bool) {
 func (p *NRIResolver) GetPodInfoByIP(ip string) (*api.PodInfo, bool) {
 	return nil, false
 }
+
+// ListPods always returns nil on non-Linux platforms.
+func (p *NRIResolver) ListPods() []*api.PodInfo {
+	return nil
+}
+
+// SetOnChange is a no-op on non-Linux platforms.
+func (p *NRIResolver) SetOnChange(fn func(context.Context)) {}

@@ -6,11 +6,15 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
 	nriapi "github.com/containerd/nri/pkg/api"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/kube-network-policies/pkg/api"
+	"sigs.k8s.io/kube-network-policies/pkg/podinfo"
 )
 
 // --- Helpers ---
@@ -251,6 +255,9 @@ func TestNRIResolver_OnClose(t *testing.T) {
 func TestNRIResolver_Concurrent(t *testing.T) {
 	ctx := context.Background()
 	resolver := newTestResolver()
+	resolver.SetOnChange(func(context.Context) {
+		_ = resolver.ListPods()
+	})
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		ip := fmt.Sprintf("10.0.%d.1", i)
@@ -324,4 +331,96 @@ func TestGetPodIPs(t *testing.T) {
 			t.Errorf("getPodIPs() expected empty slice, got %v", ips)
 		}
 	})
+}
+
+func TestNRIResolver_HostNetworkAndEmptyIPIgnored(t *testing.T) {
+	ctx := context.Background()
+	resolver := newTestResolver()
+	calls := 0
+	resolver.SetOnChange(func(context.Context) { calls++ })
+
+	hostPod := makeNRISandbox("host-1", "kube-system", "host", "", []string{"192.168.0.10"})
+	if err := resolver.RunPodSandbox(ctx, hostPod); err != nil {
+		t.Fatalf("RunPodSandbox() failed: %v", err)
+	}
+	emptyIP := makeNRISandbox("empty-1", "ns1", "empty", "/dev/null/nonexistent", nil)
+	if err := resolver.RunPodSandbox(ctx, emptyIP); err != nil {
+		t.Fatalf("RunPodSandbox() failed: %v", err)
+	}
+	if calls != 0 {
+		t.Errorf("onChange called %d times, want 0", calls)
+	}
+	if got := resolver.ListPods(); len(got) != 0 {
+		t.Errorf("ListPods() = %v, want empty", got)
+	}
+	if len(resolver.sandboxes) != 0 {
+		t.Errorf("sandboxes = %v, want empty", resolver.sandboxes)
+	}
+}
+
+func TestNRIResolver_OnChangeAndListPods(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resolver := newTestResolver()
+	resolver.ctx = ctx
+	calls := 0
+	resolver.SetOnChange(func(context.Context) {
+		_ = resolver.ListPods()
+		calls++
+	})
+
+	// Empty Synchronize is a no-op.
+	_, _ = resolver.Synchronize(ctx, nil, nil)
+	if calls != 0 {
+		t.Fatalf("empty Synchronize fired onChange: calls=%d", calls)
+	}
+
+	pod1 := makeNRIPod("ns1", "pod1", []string{"10.0.0.1", "fd00::1"})
+	_ = resolver.RunPodSandbox(ctx, pod1)
+	if calls != 1 {
+		t.Fatalf("after RunPodSandbox: calls=%d, want 1", calls)
+	}
+	// Dual-stack pod appears once in ListPods().
+	if got := resolver.ListPods(); len(got) != 1 || got[0].UID != pod1.Uid || !slices.Equal(got[0].IPs, []string{"10.0.0.1", "fd00::1"}) {
+		t.Fatalf("ListPods() = %v, want single dual-stack pod1", got)
+	}
+
+	// Taking over pod1's IPs makes pod2 the sole owner in ListPods(); late Stop/Remove of pod1 does not notify.
+	pod2 := makeNRIPod("ns1", "pod2", []string{"10.0.0.1", "fd00::1"})
+	_ = resolver.RunPodSandbox(ctx, pod2)
+	if got := resolver.ListPods(); len(got) != 1 || got[0].UID != pod2.Uid {
+		t.Fatalf("ListPods() after takeover = %v, want only pod2", got)
+	}
+	_ = resolver.StopPodSandbox(ctx, pod1)
+	_ = resolver.RemovePodSandbox(ctx, pod1)
+	if calls != 2 {
+		t.Fatalf("after takeover + stale stop/remove: calls=%d, want 2", calls)
+	}
+
+	// Active onClose notifies once; Synchronize restoring 2 pods notifies once.
+	resolver.onClose()
+	if calls != 3 {
+		t.Fatalf("after onClose: calls=%d, want 3", calls)
+	}
+	pod3 := makeNRIPod("ns1", "pod3", []string{"10.0.0.2"})
+	_, _ = resolver.Synchronize(ctx, []*nriapi.PodSandbox{pod2, pod3}, nil)
+	if calls != 4 {
+		t.Fatalf("after multi-pod Synchronize: calls=%d, want 4", calls)
+	}
+
+	// onClose does not notify after resolver context is canceled.
+	cancel()
+	resolver.onClose()
+	if calls != 4 {
+		t.Fatalf("canceled onClose fired onChange: calls=%d, want 4", calls)
+	}
+}
+
+func TestNRIResolver_NewLocalPodInformer(t *testing.T) {
+	factory := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
+	base := factory.Core().V1().Pods()
+	wrapped, err := podinfo.NewLocalPodInformer(base, newTestResolver())
+	if err != nil || wrapped == base {
+		t.Fatalf("NewLocalPodInformer(base, *NRIResolver) = (%v, %v), want wrapped informer", wrapped, err)
+	}
 }
