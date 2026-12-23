@@ -41,6 +41,7 @@ type mockPolicyEvaluator struct {
 	ips            []netip.Addr
 	divertAll      bool
 	isReady        bool
+	readyFunc      func() bool
 	sync           api.SyncFunc
 	evaluateEgress func(context.Context, *network.Packet, *api.PodInfo, *api.PodInfo) (api.Verdict, error)
 }
@@ -58,7 +59,12 @@ func (m *mockPolicyEvaluator) EvaluateEgress(ctx context.Context, p *network.Pac
 func (m *mockPolicyEvaluator) SetDataplaneSyncCallback(syncFn api.SyncFunc) {
 	m.sync = syncFn
 }
-func (m *mockPolicyEvaluator) Ready() bool { return m.isReady }
+func (m *mockPolicyEvaluator) Ready() bool {
+	if m.readyFunc != nil {
+		return m.readyFunc()
+	}
+	return m.isReady
+}
 func (m *mockPolicyEvaluator) ManagedIPs(context.Context) ([]netip.Addr, bool, error) {
 	return m.ips, m.divertAll, nil
 }
@@ -305,7 +311,6 @@ table inet kube-network-policies {
 		ip daddr @podips-v4 queue flags bypass to 102
 		ip6 saddr @podips-v6 queue flags bypass to 102
 		ip6 daddr @podips-v6 queue flags bypass to 102
-		ct label set 28
 	}
 
 	chain input {
@@ -323,6 +328,10 @@ table inet kube-network-policies {
 		ip daddr @podips-v4 queue flags bypass to 102
 		ip6 saddr @podips-v6 queue flags bypass to 102
 		ip6 daddr @podips-v6 queue flags bypass to 102
+	}
+
+	chain ct-labels {
+		ct label set 28
 	}
 }
 `,
@@ -357,7 +366,6 @@ table inet kube-network-policies {
 		ct state related ct direction reply counter packets 0 bytes 0 accept
 		ct label 28 ct state established,related counter packets 0 bytes 0 accept
 		queue to 102
-		ct label set 28
 	}
 	chain input {
 		type filter hook input priority srcnat + 1; policy accept;
@@ -369,6 +377,9 @@ table inet kube-network-policies {
 		meta l4proto != udp accept
 		udp dport != 53 accept
 		queue to 102
+	}
+	chain ct-labels {
+		ct label set 28
 	}
 }
 `,
@@ -405,12 +416,14 @@ table inet kube-network-policies {
 		ct state related ct direction reply counter packets 0 bytes 0 accept
 		ct label 28 ct state established,related counter packets 0 bytes 0 accept
 		queue to 102
-		ct label set 28
 	}
 	chain input {
 		type filter hook input priority srcnat + 1; policy accept;
 		iifname "lo" accept
 		ct state new queue to 102
+	}
+	chain ct-labels {
+		ct label set 28
 	}
 }
 `,
@@ -759,8 +772,8 @@ func testNetworkPolicies_Resync(t *testing.T) {
 
 	sync()
 	before := chainHandles(t, config.NFTableName)
-	if len(before) != 4 {
-		t.Fatalf("expected the table and the postrouting, input and prerouting chains, got %v", before)
+	if len(before) != 5 {
+		t.Fatalf("expected the table and the postrouting, input, prerouting and ct-labels chains, got %v", before)
 	}
 
 	steps := []struct {
@@ -1013,6 +1026,7 @@ func testNetworkPolicies_RejectedSyncKeepsTable(t *testing.T) {
 		t.Fatalf("the owner table was not created: %v", owned)
 	}
 
+	var probes atomic.Int32
 	queued := make(chan struct{}, 1)
 	release := make(chan struct{})
 	evaluator := &mockPolicyEvaluator{
@@ -1022,6 +1036,7 @@ func testNetworkPolicies_RejectedSyncKeepsTable(t *testing.T) {
 		evaluateEgress: func(_ context.Context, p *network.Packet, _, _ *api.PodInfo) (api.Verdict, error) {
 			switch p.DstPort {
 			case probePort:
+				probes.Add(1)
 				return api.VerdictDeny, nil
 			case udpPort:
 				select {
@@ -1042,7 +1057,17 @@ func testNetworkPolicies_RejectedSyncKeepsTable(t *testing.T) {
 	controller := newTestController(config, []api.PolicyEvaluator{evaluator})
 	// The initial sync fails, Run logs it and opens the queue anyway.
 	go func() { _ = controller.Run(t.Context()) }()
-	waitForController(t, fmt.Sprintf("127.0.0.1:%d", probePort))
+	// The owner's queue rule has no bypass flag, so packets time out even before
+	// the controller binds the queue. Wait until a probe packet actually reaches
+	// the evaluator so we know the queue is open.
+	for deadline := time.Now().Add(5 * time.Second); probes.Load() == 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("controller is not ready: no probe packet reached the evaluator")
+		}
+		if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", probePort), 100*time.Millisecond); err == nil {
+			c.Close()
+		}
+	}
 
 	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: udpPort})
 	if err != nil {
@@ -1441,7 +1466,7 @@ func testController_NodeInitiatedConnectionClose(t *testing.T) {
 
 	// Wait until the nftables rules are synced in the namespace.
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		if out, err := exec.Command("nft", "list", "table", "inet", config.NFTableName).Output(); err == nil && len(out) > 0 {
+		if out, err := exec.Command("nft", "list", "table", "inet", config.NFTableName).Output(); err == nil && strings.Contains(string(out), "chain postrouting") {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -1503,5 +1528,144 @@ func testController_NodeInitiatedConnectionClose(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := queuedPackets.Load(); got != 0 {
 		t.Fatalf("expected 0 packets queued to nfqueue for node-initiated connection, got %d", got)
+	}
+}
+
+// TestController_ConntrackLabelsBeforeReady verifies that Controller.Run
+// enables the kernel conntrack labels extension before waiting for
+// policyEngine.Ready(). Connections opened during the readiness wait must be
+// labelled on their first queued packet after the full ruleset loads instead
+// of being sent to userspace for their entire lifetime.
+// Ref: https://github.com/kubernetes-sigs/kube-network-policies/issues/447
+func TestController_ConntrackLabelsBeforeReady(t *testing.T) {
+	if !unpriviledUserns() {
+		t.Skip("Test requires unprivileged user namespaces")
+	}
+	execInUserns(t, testController_ConntrackLabelsBeforeReady, syscall.CLONE_NEWNET)
+}
+
+func testController_ConntrackLabelsBeforeReady(t *testing.T) {
+	if out, err := exec.Command("ip", "link", "set", "lo", "up").CombinedOutput(); err != nil {
+		t.Fatalf("failed to bring lo up: %v: %s", err, out)
+	}
+	// Enable conntrack in the netns without ct labels, as kube-proxy or a CNI
+	// does on a fresh node before kube-network-policies starts.
+	if out, err := exec.Command("nft", "add table inet pre_existing; add chain inet pre_existing c { type filter hook output priority 0; ct state new counter; }").CombinedOutput(); err != nil {
+		t.Fatalf("failed to enable conntrack in netns: %v: %s", err, out)
+	}
+
+	const (
+		probePort   = 54322
+		allowedPort = 12347
+	)
+
+	ln := listenTCP(t, fmt.Sprintf("127.0.0.1:%d", allowedPort))
+
+	var (
+		ready       atomic.Bool
+		evaluatedMu sync.Mutex
+		evaluated   = map[int]int{}
+	)
+	evaluationsOf := func(conn net.Conn) int {
+		evaluatedMu.Lock()
+		defer evaluatedMu.Unlock()
+		return evaluated[conn.LocalAddr().(*net.TCPAddr).Port]
+	}
+
+	evaluator := &mockPolicyEvaluator{
+		name:      "readiness-window-evaluator",
+		divertAll: true,
+		readyFunc: ready.Load,
+		evaluateEgress: func(_ context.Context, p *network.Packet, _, _ *api.PodInfo) (api.Verdict, error) {
+			if p.DstPort == probePort {
+				return api.VerdictDeny, nil
+			}
+			evaluatedMu.Lock()
+			evaluated[p.SrcPort]++
+			evaluatedMu.Unlock()
+			if p.DstPort == allowedPort {
+				return api.VerdictAccept, nil
+			}
+			return api.VerdictDeny, nil
+		},
+	}
+
+	config := Config{
+		QueueID:         205,
+		FailOpen:        false,
+		StrictMode:      false,
+		NFTableName:     "test-ct-labels-early",
+		skipSkuidBypass: true,
+	}
+	if err := config.Defaults(); err != nil {
+		t.Fatalf("Defaults() error = %v", err)
+	}
+
+	controller := newTestController(config, []api.PolicyEvaluator{evaluator})
+	go func() {
+		_ = controller.Run(t.Context())
+	}()
+
+	// Wait until Controller.Run installs the hookless ct-labels chain while
+	// policyEngine.Ready() is still false.
+	var tableOut string
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		out, err := exec.Command("nft", "list", "table", "inet", config.NFTableName).Output()
+		if err == nil && strings.Contains(string(out), "chain "+ctLabelsChain) {
+			tableOut = string(out)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s chain before readiness; last output: %s", ctLabelsChain, string(out))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if strings.Contains(tableOut, "chain postrouting") {
+		t.Fatalf("postrouting chain must not exist while policyEngine.Ready() is false:\n%s", tableOut)
+	}
+
+	// Open a long-lived connection during the readiness wait and complete a
+	// round trip so the kernel confirms the conntrack entry in ESTABLISHED state.
+	clientConn, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("failed to dial %s: %v", ln.Addr(), err)
+	}
+	t.Cleanup(func() { clientConn.Close() })
+	serverConn := acceptTCP(t, ln)
+	roundTrip(t, clientConn, serverConn)
+	time.Sleep(50 * time.Millisecond)
+
+	// Mark the policy engine ready and wait for the full ruleset and nfqueue.
+	ready.Store(true)
+	waitForController(t, fmt.Sprintf("127.0.0.1:%d", probePort))
+
+	// Send several round trips over the connection opened during the readiness
+	// wait. Because the conntrack labels extension was already enabled, the
+	// first queued packet labels the entry and subsequent packets stay on the
+	// nftables fastpath.
+	for i := 0; i < 5; i++ {
+		roundTrip(t, clientConn, serverConn)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	if got := evaluationsOf(clientConn); got != 1 {
+		t.Fatalf("connection opened during readiness wait had %d packets evaluated by nfqueue, want 1 (connection was not labelled)", got)
+	}
+
+	// Re-running enableConntrackLabels over an active table (e.g. FailOpen=true
+	// restart) must be idempotent and keep existing base chains intact.
+	handlesBefore := chainHandles(t, config.NFTableName)
+	if err := controller.enableConntrackLabels(); err != nil {
+		t.Fatalf("enableConntrackLabels() over existing table failed: %v", err)
+	}
+	if diff := cmp.Diff(handlesBefore, chainHandles(t, config.NFTableName)); diff != "" {
+		t.Fatalf("enableConntrackLabels() recreated existing chains (-before +after):\n%s", diff)
+	}
+	ctLabelsOut, err := exec.Command("nft", "list", "chain", "inet", config.NFTableName, ctLabelsChain).CombinedOutput()
+	if err != nil {
+		t.Fatalf("nft list chain %s error = %v, output: %s", ctLabelsChain, err, string(ctLabelsOut))
+	}
+	if count := strings.Count(string(ctLabelsOut), "ct label set"); count != 1 {
+		t.Fatalf("expected 1 ct label set rule in %s chain after re-enabling, got %d:\n%s", ctLabelsChain, count, string(ctLabelsOut))
 	}
 }

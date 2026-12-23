@@ -48,6 +48,7 @@ const (
 	syncKey        = "dummy-key" // use the same key to sync to aggregate the events
 	podV4IPsSet    = "podips-v4"
 	podV6IPsSet    = "podips-v6"
+	ctLabelsChain  = "ct-labels"
 )
 
 // chainPolicyAccept is declared on every base chain so a sync over a chain left
@@ -240,6 +241,16 @@ func (c *Controller) Run(ctx context.Context) error {
 	logger.Info("Starting controller", "name", controllerName)
 	defer logger.Info("Shutting down controller", "name", controllerName)
 
+	// Enable the kernel conntrack labels extension before waiting for the
+	// policy engine to become ready. The kernel only allocates the extension
+	// for connections created while a rule holds nf_connlabels_get()
+	// (net->ct.labels_used > 0); waiting until the full ruleset is loaded
+	// leaves connections opened during startup permanently unlabelled.
+	// Ref: https://github.com/kubernetes-sigs/kube-network-policies/issues/447
+	if err := c.enableConntrackLabels(); err != nil {
+		logger.Error(err, "failed to enable conntrack labels before policy engine readiness")
+	}
+
 	// Wait for the policy engine to be ready
 	// Wait for the policy engine and all its evaluators to become ready.
 	logger.Info("Waiting for the policy engine to become ready...")
@@ -344,7 +355,10 @@ func (c *Controller) Run(ctx context.Context) error {
 			packetProcessingSum.Observe(processingTime)
 			verdictStr := verdictString(verdict)
 			packetCounterVec.WithLabelValues(string(packet.Proto), string(packet.Family), verdictStr).Inc()
-			logger.V(4).Info("Finished syncing packet", "id", *a.PacketID, "duration", time.Since(startTime), "verdict", verdictStr)
+			if packet.Established {
+				establishedPacketCounter.Inc()
+			}
+			logger.V(4).Info("Finished syncing packet", "id", *a.PacketID, "duration", time.Since(startTime), "verdict", verdictStr, "established", packet.Established)
 		}()
 
 		verdictOptions := []nfqueue.VerdictOption{}
@@ -680,6 +694,55 @@ func (c *Controller) writePodIPSets(allPodIPs []netip.Addr) error {
 	return nft.Flush()
 }
 
+// enableConntrackLabels installs a hookless regular chain containing a single
+// "ct label set" rule in the controller's table without disturbing existing
+// chains or sets. This increments net->ct.labels_used in the network namespace
+// immediately on startup without filtering any traffic.
+func (c *Controller) enableConntrackLabels() error {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	if c.stopped {
+		return nil
+	}
+
+	nft, err := nftables.New()
+	if err != nil {
+		return fmt.Errorf("can not start nftables: %w", err)
+	}
+	table := &nftables.Table{
+		Name:   c.config.NFTableName,
+		Family: nftables.TableFamilyINet,
+	}
+	nft.AddTable(table)
+	c.addConntrackLabelsChain(nft, table, true)
+	return nft.Flush()
+}
+
+// addConntrackLabelsChain adds a hookless regular chain with a single
+// "ct label set" rule to keep the kernel conntrack labels extension enabled
+// (net->ct.labels_used > 0). Because the chain has no netfilter hook, no packet
+// ever executes it, while netlink verdict operations can still set conntrack
+// labels without failing with ENOSPC.
+// Ref: https://patchwork.ozlabs.org/project/netfilter-devel/patch/20251020200805.298670-1-aojea@google.com/
+// Ref: https://github.com/kubernetes-sigs/kube-network-policies/issues/447
+func (c *Controller) addConntrackLabelsChain(nft *nftables.Conn, table *nftables.Table, flushChain bool) {
+	chain := nft.AddChain(&nftables.Chain{
+		Name:  ctLabelsChain,
+		Table: table,
+	})
+	if flushChain {
+		nft.FlushChain(chain)
+	}
+	nft.AddRule(&nftables.Rule{
+		Table: table,
+		Chain: chain,
+		Exprs: []expr.Any{
+			&expr.Immediate{Register: 0x1, Data: generateLabelMask(c.config.CTLabelAccept)},
+			&expr.Ct{Register: 0x1, SourceRegister: true, Key: expr.CtKeyLABELS},
+		},
+	})
+}
+
 // writeNFTablesRules sends the whole ruleset (including set declarations and
 // elements) in one atomic transaction. With recreate the table is deleted and
 // created again in the same transaction, otherwise its rules are flushed and
@@ -976,19 +1039,6 @@ func (c *Controller) writeNFTablesRules(ctx context.Context, allPodIPs []netip.A
 		})
 	}
 
-	// There has to be a "fake" entry to set labels in order to enable the ct label extension mechanism,
-	// This entry will only match if the queue is bypassed and the packet is accepted in that case.
-	// The entry is needed because otherwise netlink operations to set the conntrack labels will fail with ENOSPC
-	// see https://patchwork.ozlabs.org/project/netfilter-devel/patch/20251020200805.298670-1-aojea@google.com/
-	nft.AddRule(&nftables.Rule{
-		Table: table,
-		Chain: chain,
-		Exprs: []expr.Any{
-			&expr.Immediate{Register: 0x1, Data: generateLabelMask(c.config.CTLabelAccept)},
-			&expr.Ct{Register: 0x1, SourceRegister: true, Key: expr.CtKeyLABELS},
-		},
-	})
-
 	// INPUT chain: evaluate pod-to-host (egress toward the node itself) network policies.
 	// Only the first packet of new connections (ct state new) is queued.
 	// TODO: investigate why if we process not only new, e2e tests start failing.
@@ -1062,6 +1112,10 @@ func (c *Controller) writeNFTablesRules(ctx context.Context, allPodIPs []netip.A
 	if c.config.NetfilterBug1766Fix {
 		c.addDNSRacersWorkaroundRules(nft, table, divertAll)
 	}
+
+	// Keep the conntrack labels extension enabled in a hookless regular chain
+	// so it never executes on packets that bypass the queue.
+	c.addConntrackLabelsChain(nft, table, false)
 
 	if divertAll {
 		// flush table does not delete the sets, and they are unreferenced once

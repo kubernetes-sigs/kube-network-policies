@@ -39,6 +39,12 @@ var (
 		Help:      "Number of packets",
 	}, []string{"protocol", "family", "verdict"})
 
+	establishedPacketCounter = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: "kube_network_policies",
+		Name:      "established_packet_count",
+		Help:      "Number of packets belonging to established connections sent to userspace for evaluation",
+	})
+
 	nfqueueQueueTotal = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: "kube_network_policies",
 		Name:      "nfqueue_queue_total",
@@ -73,6 +79,7 @@ func registerMetrics(ctx context.Context) {
 		prometheus.MustRegister(packetProcessingHist)
 		prometheus.MustRegister(packetProcessingSum)
 		prometheus.MustRegister(packetCounterVec)
+		prometheus.MustRegister(establishedPacketCounter)
 		prometheus.MustRegister(nfqueueQueueTotal)
 		prometheus.MustRegister(nfqueueQueueDropped)
 		prometheus.MustRegister(nfqueueUserDropped)
