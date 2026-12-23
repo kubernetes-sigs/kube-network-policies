@@ -39,7 +39,7 @@ Learn how to engage with the Kubernetes community on the [community page](http:/
 You can reach the maintainers of this project at:
 
 - **Slack:** [#sig-network](https://kubernetes.slack.com/messages/sig-network) on Kubernetes Slack
-- **Mailing List:** [sig-network](https://groups.google.com/a/kubernetes.io/g/sig-network)
+- **Mailing List:** [kubernetes-sig-network](https://groups.google.com/g/kubernetes-sig-network)
 
 ### Code of Conduct
 

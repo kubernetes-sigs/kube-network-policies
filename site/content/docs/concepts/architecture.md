@@ -34,8 +34,8 @@ graph LR
     Controller[Dataplane Controller] -->|Sends packets to| Engine[Policy Engine]
     Engine -->|Resolves IPs using| PIP[Pod Info Provider]
     Engine -->|Evaluates policies using| Evaluators[Policy Evaluators]
-    Evaluators --> ANP[Admin Network Policy]
-    Evaluators --> BANP[Baseline Admin Network Policy]
+    Evaluators --> CNPAdmin["Cluster Network Policy (Admin Tier)"]
+    Evaluators --> CNPBaseline["Cluster Network Policy (Baseline Tier)"]
     Evaluators --> NP[K8s Network Policy]
 ```
 
