@@ -18,7 +18,6 @@ import (
 	"sigs.k8s.io/kube-network-policies/pkg/network"
 	"sigs.k8s.io/kube-network-policies/pkg/networkpolicy"
 	npav1alpha2 "sigs.k8s.io/network-policy-api/apis/v1alpha2"
-	npaclientfake "sigs.k8s.io/network-policy-api/pkg/client/clientset/versioned/fake"
 	npainformers "sigs.k8s.io/network-policy-api/pkg/client/informers/externalversions"
 )
 
@@ -260,8 +259,8 @@ func Test_ClusterNetworkPolicy_Evaluation(t *testing.T) {
 			nodeInformer := informerFactory.Core().V1().Nodes()
 			nodeInformer.Informer().GetStore().Add(testNode)
 
-			npaClient := npaclientfake.NewSimpleClientset()
-			npaInformerFactory := npainformers.NewSharedInformerFactory(npaClient, 0)
+			// The informer is not started; policies are seeded directly into its store.
+			npaInformerFactory := npainformers.NewSharedInformerFactory(nil, 0)
 			cnpInformer := npaInformerFactory.Policy().V1alpha2().ClusterNetworkPolicies()
 			cnpStore := cnpInformer.Informer().GetStore()
 			for _, p := range tt.policies {
@@ -673,8 +672,8 @@ func Test_ClusterNetworkPolicy_DomainNamesEstablished(t *testing.T) {
 	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
 	nodeInformer := informerFactory.Core().V1().Nodes()
 
-	npaClient := npaclientfake.NewSimpleClientset()
-	npaInformerFactory := npainformers.NewSharedInformerFactory(npaClient, 0)
+	// The informer is not started; policies are seeded directly into its store.
+	npaInformerFactory := npainformers.NewSharedInformerFactory(nil, 0)
 	cnpInformer := npaInformerFactory.Policy().V1alpha2().ClusterNetworkPolicies()
 	if err := cnpInformer.Informer().GetStore().Add(allowDomainDenyRest); err != nil {
 		t.Fatal(err)
